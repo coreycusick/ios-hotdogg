@@ -1,0 +1,32 @@
+--- a/UniXNU/drivers/AdrenoMetal/NativeBridgeMetalFrontend.mm
++++ b/UniXNU/drivers/AdrenoMetal/NativeBridgeMetalFrontend.mm
+@@ -4690,6 +4690,16 @@
+ - (NSArray *)tileBindings {return @[];}
+ - (NSArray *)objectBindings {return @[];}
+ - (NSArray *)meshBindings {return @[];}
++// 2026-11-27: OpenGL ES. -[GLRRenderPipelineStateES initWithPipelineState:reflection:] (AppleMetalGLRenderer) asks the reflection for
++// Metal's private -usageFlags; this class had no answer and no forwarding, so the first glClear threw "unrecognized selector" and
++// Angry Birds / Geometry Dash aborted. No flags: nothing beyond the bindings is known about the functions. Any other private
++// selector is answered with zeroes (logged once, as on the NBObject classes) rather than thrown.
++- (uint64_t)usageFlags {return 0;}
++- (NSMethodSignature *)methodSignatureForSelector:(SEL)selector {
++ NSMethodSignature *signature=[super methodSignatureForSelector:selector];
++ return signature?signature:missingSignature(self,selector);
++}
++- (void)forwardInvocation:(NSInvocation *)invocation {answerMissing(invocation);}
+ @end
+ @interface NBComputePipelineReflection : MTLComputePipelineReflection
+ @property(nonatomic,strong) NSArray *argumentList;
+@@ -4697,6 +4707,12 @@
+ @implementation NBComputePipelineReflection
+ - (NSArray *)arguments {return _argumentList;}
+ - (NSArray *)bindings {return _argumentList;}
++- (uint64_t)usageFlags {return 0;}   // as NBRenderPipelineReflection (2026-11-27)
++- (NSMethodSignature *)methodSignatureForSelector:(SEL)selector {
++ NSMethodSignature *signature=[super methodSignatureForSelector:selector];
++ return signature?signature:missingSignature(self,selector);
++}
++- (void)forwardInvocation:(NSInvocation *)invocation {answerMissing(invocation);}
+ @end
+ // The runtime's JSON as objects (nil, with the reason logged, for a refusal).
+ static NSDictionary *reflectionJSON(NmbReflection *reflection,const char *what) {

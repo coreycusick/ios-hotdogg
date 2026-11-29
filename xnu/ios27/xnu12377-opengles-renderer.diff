@@ -1,0 +1,19 @@
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -852,6 +852,16 @@
+ 			accel->setProperty("MetalPluginName", "NativeAdrenoMetal");
+ 			accel->setProperty("MetalPluginClassName", "NativeAdrenoMetalDevice");
+ 			accel->setProperty("IOGLBundleName", "NativeAdrenoMetal");
++			/*
++			 * 2026-11-27: OpenGL ES. libGFXShared (gfxGetPlugins) loads /System/Library/Extensions/<name>.bundle,
++			 * <name> from this service's IOGLESMetalBundleName (or IOGLESBundleName when com.apple.opengl UseMetal
++			 * and IOGLESDefaultUseMetal are both off). Without them every EAGLContext init returned nil (Balatro,
++			 * Geometry Dash, Angry Birds). AppleMetalGLRenderer is iOS's GL-on-Metal renderer: it draws through
++			 * our Metal device.
++			 */
++			accel->setProperty("IOGLESBundleName", "AppleMetalGLRenderer");
++			accel->setProperty("IOGLESMetalBundleName", "AppleMetalGLRenderer");
++			accel->setProperty("IOGLESDefaultUseMetal", kOSBooleanTrue);
+ 			accel->setProperty("model", "Adreno 640");
+ 			accel->setProperty(kIOUserClientClassKey, "SweetAcceleratorUserClient");
+ 		} else if (mtl == 2) {

@@ -1,0 +1,14 @@
+--- a/UniXNU/drivers/AdrenoMetal/NativeBridgeMetalFrontend.mm
++++ b/UniXNU/drivers/AdrenoMetal/NativeBridgeMetalFrontend.mm
+@@ -5120,6 +5120,11 @@
+  NBFence *fence=[NBFence new];fence.handle=handle;return (id<MTLFence>)fence;
+ }
+ - (NSUInteger)currentAllocatedSize {return nmb_device_current_allocated_size(gDevice);}
++// 2026-11-27: OpenGL ES. AppleMetalGLRenderer's GLDFramebufferRec::updateState adds up its colour attachments' bits per pixel
++// (MTLPixelFormatGetInfoForDevice) and calls the framebuffer unsupported when the sum is above maxFramebufferStorageBits. The
++// device had no answer, so it read 0 and every GL framebuffer was GL_FRAMEBUFFER_UNSUPPORTED (glprobe, Balatro "cannot use OpenGL",
++// black Geometry Dash / Angry Birds). 512 bits per sample, as Apple's A11 and later GPUs answer (eight RGBA16Float targets).
++- (NSUInteger)maxFramebufferStorageBits {return 512;}
+ - (NSUInteger)recommendedMaxWorkingSetSize {
+  // A process's cache budget is a quarter of the RAM exposed by the selected board.
+  uint64_t bytes=0;size_t size=sizeof bytes;

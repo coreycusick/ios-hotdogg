@@ -1,0 +1,17 @@
+--- a/UniXNU/drivers/AdrenoMetal/NativeBridgeMetalFrontend.mm
++++ b/UniXNU/drivers/AdrenoMetal/NativeBridgeMetalFrontend.mm
+@@ -1511,6 +1511,14 @@
+  const uint64_t s=_descriptor.swizzle;
+  return MTLTextureSwizzleChannelsMake((MTLTextureSwizzle)(s&255),(MTLTextureSwizzle)((s>>8)&255),(MTLTextureSwizzle)((s>>16)&255),(MTLTextureSwizzle)((s>>24)&255));
+ }
++// 2026-11-27: OpenGL ES. Metal's private -swizzleKey (red | green << 8 | blue << 16 | alpha << 24, identity 0x05040302), asked by
++// AppleMetalGLRenderer of each texture it attaches. Missing, it answered 0 (all channels MTLTextureSwizzleZero) and the GL
++// framebuffer came back GL_FRAMEBUFFER_UNSUPPORTED (glprobe).
++- (uint32_t)swizzleKey {
++ const MTLTextureSwizzleChannels c=[self swizzle];
++ const uint32_t key=(uint32_t)c.red|((uint32_t)c.green<<8)|((uint32_t)c.blue<<16)|((uint32_t)c.alpha<<24);
++ return key?key:0x05040302u;   // a texture made with no descriptor swizzle (an IOSurface's): identity
++}
+ - (void)dealloc {
+  DetailSpan timing(5,(uintptr_t)_handle);
+  if(_purgeCounted)countPurgeable(_purgeCounted,0,nmb_texture_allocated_size(_handle));

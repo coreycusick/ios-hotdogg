@@ -1,0 +1,201 @@
+--- a/pexpert/pexpert/arm64/SWEET.h
++++ b/pexpert/pexpert/arm64/SWEET.h
+@@ -50,6 +50,8 @@
+  */
+ #define SWEET_VTIMER_INTID        19
+ #define SWEET_IPI_SGI             1       // SGI used for cross-CPU signals
++/* 2026-11-27: the Adreno 640's interrupt (kgsl_3d0_irq, SPI 300: INTID 32 + 300), bsd/dev/sweet_gpu.c */
++#define SWEET_GPU_INTID           332
+ 
+ #define GIC_SPURIOUS_IRQ          1023    // IRQ no. for GIC spurious interrupt
+ 
+--- a/pexpert/arm/pe_fiq.c
++++ b/pexpert/arm/pe_fiq.c
+@@ -49,6 +49,37 @@
+ #define gicr_write32(offset, data) (_gic_write32(gicr_pe_base + (offset), (data)))
+ #define gicr_read64(offset) (_gic_read64(gicr_pe_base + (offset)))
+ 
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++/*
++ * 2026-11-27 (Claude): one shared peripheral interrupt on, as a level-triggered Group 1 IRQ routed to the boot
++ * CPU (as Linux's gic_dist_config / gic_set_affinity leave it). sleh_irq hands it on by INTID. 0 = done.
++ */
++int
++sweet_gic_enable_spi(uint32_t intid)
++{
++	if (gicd_base == 0 || intid < 32 || intid >= 1020) {
++		return -1;
++	}
++	uint32_t word = intid / 32, bit = 1U << (intid % 32);
++	gicd_write32(0x80 + 4 * word, gicd_read32(0x80 + 4 * word) | bit);             /* GICD_IGROUPR: group 1 */
++	gicd_write32(0xd00 + 4 * word, gicd_read32(0xd00 + 4 * word) & ~bit);          /* GICD_IGRPMODR: non-secure */
++	uint32_t cfg = 0xc00 + 4 * (intid / 16), shift = 2 * (intid % 16) + 1;
++	gicd_write32(cfg, gicd_read32(cfg) & ~(1U << shift));                            /* GICD_ICFGR: level */
++	uint32_t pri = 0x400 + (intid & ~3U), pshift = 8 * (intid & 3);
++	gicd_write32(pri, (gicd_read32(pri) & ~(0xffU << pshift)) | (0xa0U << pshift));  /* GICD_IPRIORITYR */
++	uint64_t mpidr = __builtin_arm_rsr64("MPIDR_EL1");
++	uint64_t route = mpidr & 0xff00ffffffULL;                                         /* Aff3.Aff2.Aff1.Aff0, IRM 0 */
++	*(volatile uint32_t *)(gicd_base + 0x6000 + 8 * intid) = (uint32_t)route;       /* GICD_IROUTER */
++	*(volatile uint32_t *)(gicd_base + 0x6000 + 8 * intid + 4) = (uint32_t)(route >> 32);
++	__builtin_arm_dsb(0xf);                                                          /* DSB SY */
++	gicd_write32(0x100 + 4 * word, bit);                                             /* GICD_ISENABLER */
++	while (gicd_read32(GICD_CTLR) & GICD_CTLR_RWP) {
++	}
++	kprintf("SWEET GIC: SPI INTID %u on, routed to MPIDR %#llx\n", intid, route);
++	return 0;
++}
++#endif
++
+ static vm_offset_t
+ find_gicr_pe_base()
+ {
+--- a/osfmk/arm64/sleh.c
++++ b/osfmk/arm64/sleh.c
+@@ -38,6 +38,7 @@
+ #include <arm64/machine_machdep.h>
+ #if defined(SWEET)
+ extern uint32_t sweet_vtimer_intid;
++extern void sweet_gpu_irq(void);        /* bsd/dev/sweet_gpu.c, the Adreno's interrupt (SWEET_GPU_INTID) */
+ #endif
+ #include <kern/cpc.h>
+ #include <arm64/instructions.h>
+@@ -3781,7 +3782,9 @@
+ 		cpu_signal_handler();
+ 	} else {
+ 		sleh_interrupt_handler_prologue(state, DBG_INTR_TYPE_OTHER);
+-		if (cdp->interrupt_handler) {
++		if (intid == SWEET_GPU_INTID) {
++			sweet_gpu_irq();
++		} else if (cdp->interrupt_handler) {
+ 			cdp->interrupt_handler(cdp->interrupt_target, cdp->interrupt_refCon,
+ 			    cdp->interrupt_nub, intid);
+ 		}
+--- a/bsd/dev/sweet_gpu.c
++++ b/bsd/dev/sweet_gpu.c
+@@ -55,6 +55,7 @@
+ #include <sys/param.h>
+ #include <sys/systm.h>
+ #include <sys/errno.h>
++#include <sys/sysctl.h>
+ #include <sys/vnode.h>
+ #include <kern/clock.h>
+ #include <kern/thread.h>
+@@ -2941,6 +2942,77 @@
+ 
+ extern int get_preemption_level(void);   /* osfmk/arm/cpu_data.h */
+ 
++/*
++ * 2026-11-27 (Claude): fence waits woken by the GPU's own interrupt. Every submit already ends with
++ * CP_EVENT_WRITE(CACHE_FLUSH_TS | IRQ); with RBBM_INT_0_MASK bit 20 set the Adreno raises SPI 300 (INTID 332,
++ * pexpert/arm/pe_fiq.c sweet_gic_enable_spi) when the fence word lands, and sweet_gpu_irq (from sleh_irq) clears
++ * it and wakes every waiter, which look at their fence again. A waiter sleeps until that wakeup, at most
++ * GPU_IRQ_FALLBACK_US (in case one is lost or the mask was reset), and only once an interrupt has really been
++ * seen; until then the 64 short sleeps below. kern.sweet_gpu_irq: 0 = never wait on the interrupt; reads back
++ * how many came.
++ */
++#define GPU_INT_CACHE_FLUSH_TS  (1u << 20)
++#define GPU_IRQ_FALLBACK_US     2000
++static int gpu_irq_use = 1;
++/* the longest a waiter sleeps between looks when no interrupt comes (us); sysctl kern.sweet_gpu_irq_nap_us */
++static int gpu_irq_nap_us = GPU_IRQ_FALLBACK_US;
++SYSCTL_INT(_kern, OID_AUTO, sweet_gpu_irq_nap_us, CTLFLAG_RW | CTLFLAG_LOCKED, &gpu_irq_nap_us, 0,
++    "GPU fence wait: longest sleep between looks without an interrupt, us");
++static uint64_t gpu_irq_count, gpu_irq_wakes, gpu_irq_fallbacks, gpu_irq_deadline_ends;
++static bool gpu_irq_enabled;
++static int gpu_fence_event;
++
++void sweet_gpu_irq(void);
++void
++sweet_gpu_irq(void)
++{
++	if (!be_ready || be_gpu == 0) {
++		return;
++	}
++	uint32_t status = grd((vm_offset_t)be_gpu, 0x201);              /* RBBM_INT_0_STATUS */
++	gwr((vm_offset_t)be_gpu, 0x0037, status);                       /* RBBM_INT_CLEAR_CMD */
++	gpu_irq_count++;
++	thread_wakeup((event_t)&gpu_fence_event);
++}
++
++static int
++sysctl_sweet_gpu_irq SYSCTL_HANDLER_ARGS
++{
++#pragma unused(oidp, arg1, arg2)
++	char s[200];
++	int error;
++	if (req->newptr != USER_ADDR_NULL) {
++		/* sysctl(8) sends a string property's new value as text: "0" / "1" */
++		char in[8] = "";
++		size_t n = req->newlen < sizeof(in) - 1 ? req->newlen : sizeof(in) - 1;
++		error = SYSCTL_IN(req, in, n);
++		if (error) {
++			return error;
++		}
++		gpu_irq_use = in[0] != '0';
++		return 0;
++	}
++	snprintf(s, sizeof(s), "use %d, enabled %d, interrupts %llu, waits woken %llu, 2 ms fallback timeouts %llu, "
++	    "caller deadline reached %llu\n", gpu_irq_use, gpu_irq_enabled, gpu_irq_count, gpu_irq_wakes,
++	    gpu_irq_fallbacks, gpu_irq_deadline_ends);
++	return SYSCTL_OUT(req, s, strlen(s) + 1);
++}
++SYSCTL_PROC(_kern, OID_AUTO, sweet_gpu_irq, CTLTYPE_STRING | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 0,
++    sysctl_sweet_gpu_irq, "A", "GPU fence interrupt: write 0 to stop waiting on it");
++
++extern int sweet_gic_enable_spi(uint32_t intid);        /* pexpert/arm/pe_fiq.c */
++
++static void
++gpu_irq_start(void)
++{
++	uint32_t mask = grd((vm_offset_t)be_gpu, 0x38);                 /* RBBM_INT_0_MASK */
++	gwr((vm_offset_t)be_gpu, 0x0037, grd((vm_offset_t)be_gpu, 0x201));
++	gwr((vm_offset_t)be_gpu, 0x38, mask | GPU_INT_CACHE_FLUSH_TS);
++	gpu_irq_enabled = sweet_gic_enable_spi(SWEET_GPU_INTID) == 0;
++	printf("SWEET GPU: fence interrupt %s (RBBM_INT_0_MASK %#x -> %#x)\n", gpu_irq_enabled ? "on" : "NOT on",
++	    mask, grd((vm_offset_t)be_gpu, 0x38));
++}
++
+ /* 0 when the fence has passed; ETIMEDOUT after timeout_ns (0: just look) */
+ int
+ sweet_gpu_wait_fence_ns(uint32_t fence, uint64_t timeout_ns)
+@@ -2956,6 +3028,32 @@
+ 			sweet_gpu_hang_check(timeout_ns != 0);  /* 0176; 0238: a real waiter may reset the GPU */
+ 			return ETIMEDOUT;
+ 		}
++		if (gpu_irq_use && gpu_irq_enabled && gpu_irq_count != 0 && get_preemption_level() == 0 &&
++		    ml_get_interrupts_enabled()) {
++			if (!(grd((vm_offset_t)be_gpu, 0x38) & GPU_INT_CACHE_FLUSH_TS)) {
++				gwr((vm_offset_t)be_gpu, 0x38, grd((vm_offset_t)be_gpu, 0x38) | GPU_INT_CACHE_FLUSH_TS);
++			}
++			uint64_t until;
++			clock_interval_to_deadline(gpu_irq_nap_us > 20 ? (uint32_t)gpu_irq_nap_us : 20, NSEC_PER_USEC, &until);
++			if (until > deadline) {
++				until = deadline;
++			}
++			assert_wait_deadline((event_t)&gpu_fence_event, THREAD_UNINT, until);
++			if (redwood_gpu_done(fence)) {          /* landed between the look and the wait */
++				clear_wait(current_thread(), THREAD_AWAKENED);
++				return 0;
++			}
++			if (thread_block(THREAD_CONTINUE_NULL) == THREAD_TIMED_OUT) {
++				if (until == deadline) {
++					gpu_irq_deadline_ends++;        /* the caller's own timeout, not a missed interrupt */
++				} else {
++					gpu_irq_fallbacks++;
++				}
++			} else {
++				gpu_irq_wakes++;
++			}
++			continue;
++		}
+ 		if (spin < 64) {
+ 			/*
+ 			 * Most fences pass within a frame: look often first. 2026-11-27 (Claude): a timed sleep, not delay(20),
+@@ -3025,6 +3123,7 @@
+ 	gpu_be_lock = lck_mtx_alloc_init(gpu_be_grp, LCK_ATTR_NULL);
+ 	be_ready = true;
+ 	be_tlb_flush();
++	gpu_irq_start();        /* 2026-11-27: fence waits woken by the GPU's interrupt */
+ 
+ 	/* smoke test through the backend: a client-style IB that writes a word */
+ 	uint64_t va = redwood_gpu_address(0x2000);

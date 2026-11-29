@@ -1,0 +1,16 @@
+--- a/UniXNU/drivers/AdrenoMetal/NativeBridgeMetalFrontend.mm
++++ b/UniXNU/drivers/AdrenoMetal/NativeBridgeMetalFrontend.mm
+@@ -5182,6 +5182,13 @@
+  if(iconMetalTrace()) {static std::atomic<bool> seen{false};if(!seen.exchange(true))iconMetalText("metal-queue allocated from client MTLDevice");}
+  NBQueue *queue=[NBQueue new];queue.handle=handle;return (id<MTLCommandQueue>)queue;
+ }
++// 2026-11-27: OpenGL ES. AppleMetalGLRenderer's GLDContextRec::initWithShareGroup makes its queue with
++// newCommandQueueWithDescriptor: (maxCommandBufferCount 8); missing, it went to forwardInvocation and answered nil, so every
++// GL context failed with kCGLBadAlloc (10016) and EAGLContext init returned nil (Balatro, Geometry Dash, Angry Birds).
++- (id<MTLCommandQueue>)newCommandQueueWithDescriptor:(MTLCommandQueueDescriptor *)d {
++ const NSUInteger count=d?d.maxCommandBufferCount:0;
++ return count?[(id<MTLDevice>)self newCommandQueueWithMaxCommandBufferCount:count]:[(id<MTLDevice>)self newCommandQueue];
++}
+ - (id<MTLBuffer>)newBufferWithLength:(NSUInteger)length options:(MTLResourceOptions)options {
+  NmbBuffer *handle=nmb_buffer_new(gDevice,length,options&kNBDefinedResourceOptions,nullptr);
+  if(!handle){gRequestedResourceBytes=length;NBLOG(@"native-metal: buffer refused: %@",lastError());return nil;}
