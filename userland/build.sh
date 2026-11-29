@@ -63,6 +63,11 @@ build mpsprobe jb/mpsprobe.m -fobjc-arc -framework Foundation -framework Metal
 build glprobe jb/glprobe.m -fobjc-arc -framework Foundation -framework Metal -framework OpenGLES -framework IOKit -Wno-deprecated-declarations
 # an app's App Store receipt refresh answered as cancelled, without iOS's Apple Account sheet (Balatro): /usr/lib/libsweet-skquiet.dylib
 build libsweet-skquiet.dylib jb/skquiet.m -fobjc-arc -dynamiclib -install_name /usr/lib/libsweet-skquiet.dylib -framework Foundation -Wl,-not_for_dyld_shared_cache
+# which IOSurfaces exist (size, format, MB, in use) against SweetSurface's 1.5 GB cap: /var/local/bin/surfcensus
+build surfcensus jb/surfcensus.m -fobjc-arc -framework Foundation -framework IOSurface
+# does VideoToolbox give decoded frames back (YouTube: IOSurfaces grew to the cap)? /var/local/bin/vtleak FILE [WxH]
+build vtleak jb/vtleak.m -fobjc-arc -framework Foundation -framework AVFoundation -framework CoreMedia -framework CoreVideo \
+	-framework VideoToolbox -framework IOSurface -framework Metal
 # why +[IOSurface bs_IOSurfaceWithWidth:height:options:] returns nil in PosterBoard (black wallpaper): /var/local/bin/surfprobe
 build surfprobe jb/surfprobe.m -fobjc-arc -framework Foundation -framework IOSurface -framework IOKit
 # Bluetooth step 1, read-only: WCN3990 UART (QUP wrapper 2 SE3) clocks, pins and engine: /var/local/bin/btprobe
@@ -81,7 +86,7 @@ if [ -f bt/bluetoothd-ents.plist ]; then
 fi
 # Wi-Fi: ios-flame's wland (userland/wland/README.md): modem + WLFW + WCN3990 radio from userland over /dev/pmem
 (cd wland && $CC -Wno-unused-parameter -o ../out/wland wland.c smem.c pmem.c glink.c link.c qmi.c rmtfs.c pdmapper.c \
-	tftp.c scm.c wlfw.c radio.c ipnet.c bridge.c dms.c gnss.c) && codesign -f -s - out/wland && echo out/wland
+	tftp.c scm.c wlfw.c radio.c ipnet.c bridge.c dms.c gnss.c -framework IOKit -framework CoreFoundation) && codesign -f -s - out/wland && echo out/wland
 # Audio from the Guacamole branch: ADSP/APR playback daemon, TFA9874 amp controller, and Hakios HAL plugin.
 # SweetCodec publishes the HAL mix through /var/local/pcm.ring; adspd feeds it to the ADSP ASM stream.
 build adspd adsp/adspd.c adsp/edge.c wland/smem.c wland/qmi.c wland/pmem.c -Iwland -Wno-unused-parameter
