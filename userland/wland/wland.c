@@ -29,10 +29,13 @@
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
+#include <fcntl.h>
 #include <errno.h>
 #include <signal.h>
 #include <sys/sysctl.h>
 #include <sys/time.h>
+#include <CoreFoundation/CoreFoundation.h>
+#include <IOKit/IOKitLib.h>
 #include "pmem.h"
 #include "smem.h"
 #include "link.h"
@@ -365,7 +368,37 @@ static int qmp_send(const char *msg)
 
 #define PAS_MODEM	4
 #define MPSS_PA		0x8dc00000ull	/* flame modem_region */
-#define MPSS_SIZE	0x09600000ull	/* guacamole: modem_region is 0x9600000 (flame 0xb400000) */
+#define MPSS_SIZE	mpss_size()	/* guacamole: modem_region is 0x9600000 (flame 0xb400000) */
+
+/*
+ * hotdogg (OnePlus 7T Pro 5G McLaren, 2026-11-28): its modem_region is 0x8dc00000 + 0x3200000 (live DT; the 5G
+ * modem is an external SDX55, the SoC's own modem only carries WLAN and friends: hotdogg's modem.mdt loads
+ * 0x8dc00000-0x90c00000), with pil_video_region right behind it at 0x90e00000. TrustZone's PAS memory setup must get
+ * that region, not guacamole's 150 MiB. The board is the ADT's /sweet-board (mkadt.py --hotdogg); none = guacamole.
+ */
+static int is_hotdogg(void)
+{
+	static int board = -1;
+	if (board >= 0)
+		return board;
+	board = 0;
+	io_registry_entry_t e = IORegistryEntryFromPath(MACH_PORT_NULL, "IODeviceTree:/sweet-board");
+	if (e) {
+		CFTypeRef b = IORegistryEntryCreateCFProperty(e, CFSTR("board"), kCFAllocatorDefault, 0);
+		if (b && CFGetTypeID(b) == CFDataGetTypeID() && CFDataGetLength((CFDataRef)b) >= 7 &&
+		    !memcmp(CFDataGetBytePtr((CFDataRef)b), "hotdogg", 7))
+			board = 1;
+		if (b)
+			CFRelease(b);
+		IOObjectRelease(e);
+	}
+	return board;
+}
+
+static uint64_t mpss_size(void)
+{
+	return is_hotdogg() ? 0x03200000ull : 0x09600000ull;
+}
 #define FW_DIR		"/var/local/fw/modem"
 #define SCM_PIL(cmd)	(0x42000000ull | (2u << 8) | (cmd))
 
@@ -411,8 +444,15 @@ static int boot_modem(void)
 		for (uint32_t i = 0; i < len / 2; i++)
 			if (aux16(aux, i))
 				top_mss = i;
-	printf("boot: cx %d levels, mss %d levels: voting cx[%u] mss[%u]\n", ncx, nmss, top_cx, top_mss);
-	if (vote("cx.lvl", top_cx) || vote("mss.lvl", top_mss))
+	/*
+	 * hotdogg (2026-11-28): its modem node's proxy votes are vdd_cx only (guacamole: "vdd_cx\0vdd_mss"); on the
+	 * 5G McLaren the apps side never votes mss.lvl, and our vote there never completes (RPMh TCS timeout, the TCS
+	 * quarantined, wland exit 1). Vote cx alone there, as its Linux does.
+	 */
+	const int vote_mss = !is_hotdogg();
+	printf("boot: cx %d levels, mss %d levels: voting cx[%u]%s mss[%u]\n", ncx, nmss, top_cx,
+	    vote_mss ? "" : ", not", top_mss);
+	if (vote("cx.lvl", top_cx) || (vote_mss && vote("mss.lvl", top_mss)))
 		return -1;
 
 	/* 2. metadata: ELF header + program headers + hash segment */
@@ -823,13 +863,52 @@ static int auto_up(void)
 	return up(0);
 }
 
+/*
+ * 2026-11-28 (hotdogg bring-up): stdout and stderr also go to /dev/null, one whole line per write, so that with
+ * boot-arg sweetnull=...,wland the kernel copies them into its log ring (bsd/dev/mem.c sweet_null_tee, "|wland|
+ * text"), readable over EDL when Wi-Fi itself is what does not work. The file (StandardOutPath) still gets every
+ * byte at once, unbuffered, as before.
+ */
+static int null_fd = -1;
+struct tee { int fd; size_t n; char line[512]; };
+static struct tee tee_out = { 1 }, tee_err = { 2 };
+
+static int tee_write(void *cookie, const char *buf, int len)
+{
+	struct tee *t = cookie;
+	(void)write(t->fd, buf, (size_t)len);
+	for (int i = 0; i < len; i++) {
+		if (t->n < sizeof(t->line))
+			t->line[t->n++] = buf[i];
+		if (buf[i] == '\n' || t->n == sizeof(t->line)) {
+			(void)write(null_fd, t->line, t->n);
+			t->n = 0;
+		}
+	}
+	return len;
+}
+
 int main(int argc, char **argv)
 {
 	if (argc < 2) {
 		fprintf(stderr, "usage: wland smem | smp2p | vote RES LVL | levels RES | boot\n");
 		return 2;
 	}
+	null_fd = open("/dev/null", O_WRONLY);
+	FILE *o = null_fd < 0 ? NULL : funopen(&tee_out, NULL, tee_write, NULL, NULL);
+	FILE *e = null_fd < 0 ? NULL : funopen(&tee_err, NULL, tee_write, NULL, NULL);
+	if (o && e) {
+		stdout = o;
+		stderr = e;
+	}
 	setvbuf(stdout, NULL, _IONBF, 0);	/* a stalled bus access must not swallow the output */
+	setvbuf(stderr, NULL, _IONBF, 0);
+	/*
+	 * hotdogg (2026-11-28): its 2023 WLAN firmware accepts ath10k's HOST_CAP (guacamole's answers NOT_SUPPORTED)
+	 * and then refuses CAP (QMI error 119): send what its own icnss sends, which never includes HOST_CAP.
+	 */
+	if (is_hotdogg())
+		setenv("WLFW_NO_HOSTCAP", "1", 0);
 	pm_init();
 	if (smem_init())
 		return 1;
