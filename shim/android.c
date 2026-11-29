@@ -143,7 +143,7 @@ const char *android_boot(uintptr_t dtb)
 	uint8_t lun;
 	uint32_t first, last;
 	if (ufs_find("boot_a", &lun, &first, &last))
-		return "no boot_a partition";
+		return "no boot_a partition";	/* shim.c prints ufs_find_diag[] under it */
 	con_hex2("BOOT_A", "lun=", lun, "lba=", first);
 
 	/* Header (boot image v2, 4 KiB pages) */
@@ -218,6 +218,17 @@ const char *android_boot(uintptr_t dtb)
 		uintptr_t t2 = (top - BLK) & ~(uintptr_t)(BLK - 1);
 		uintptr_t d2 = (t2 - dtb_room) & ~(uintptr_t)(BLK - 1);
 		uintptr_t r2 = (d2 - rsz) & ~(uintptr_t)(BLK - 1);
+		/*
+		 * 2026-11-28, hotdogg: its ABL puts its own DTB (0x854fd000, 0.7 MiB) inside that top 2 MiB block,
+		 * with our (tiny) ramdisk above it at 0x856fe000. Then build the same stack below the 2 MiB
+		 * boundary under ABL's DTB instead (clear of it, and of the hyp block as before).
+		 */
+		if (r2 < dtb_end && t2 + BLK > (uintptr_t)dtb) {
+			top = (uintptr_t)dtb & ~(uintptr_t)0x1fffff;
+			t2 = (top - BLK) & ~(uintptr_t)(BLK - 1);
+			d2 = (t2 - dtb_room) & ~(uintptr_t)(BLK - 1);
+			r2 = (d2 - rsz) & ~(uintptr_t)(BLK - 1);
+		}
 		con_hex2("LAYOUT", "dtb=", (uintptr_t)dtb, "dtb_end=", dtb_end);
 		con_hex2("LAYOUT", "kernel_end=", kdst + image_size, "abl_rd=", rd);
 		con_hex2("LAYOUT", "top rd=", r2, "tramp=", t2);
@@ -249,6 +260,15 @@ const char *android_boot(uintptr_t dtb)
 	copy64(tramp, (uintptr_t)linux_tramp, tramp_len);
 	con_hex("TRAMP", tramp);
 	con_str("ANDROID", "jumping to Linux");
+#ifdef ANDROID_DEBUG
+	{	/* ANDROID_DEBUG=1 shim/build.sh: time to photograph the layout (cntvct at 19.2 MHz) */
+		uint64_t t0, t;
+		__asm__ volatile("isb; mrs %0, cntvct_el0" : "=r"(t0));
+		do
+			__asm__ volatile("isb; mrs %0, cntvct_el0" : "=r"(t));
+		while (t - t0 < 20ull * 19200000);
+	}
+#endif
 
 	__asm__ volatile("dsb sy; ic iallu; dsb sy; isb" ::: "memory");
 	((void (*)(uint64_t, uint64_t, uint64_t, uint64_t))tramp)(kdst, img, (img_len + 7) & ~7UL, ndtb);

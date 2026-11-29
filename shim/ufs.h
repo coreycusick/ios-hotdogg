@@ -5,6 +5,9 @@ void test_ufs(void);
 int ufs_open(void);
 int ufs_find(const char *name, uint8_t *lun, uint32_t *first, uint32_t *last);
 uint32_t ufs_read(uint8_t lun, uint32_t lba, uint32_t count, void *buf);
+extern uint32_t ufs_find_diag[6];	/* why ufs_find_guid passed each LUN by (ufs.c) */
+extern uint32_t ufs_last_sense;
+extern uint32_t ufs_wake_rc;	/* START STOP UNIT result, 0xff = not needed (ufs.c ufs_wake) */	/* status << 24 | key << 16 | ASC << 8 | ASCQ */
 /* Same, plus the unique partition GUID (16 bytes as stored in the GPT entry). */
 int ufs_find_guid(const char *name, uint8_t *lun, uint32_t *first, uint32_t *last, uint8_t *guid);
 /* The boot menu memory block (4 KiB, unallocated space at the end of LUN 0). 0 = ok. */

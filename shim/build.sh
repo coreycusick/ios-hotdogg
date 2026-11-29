@@ -13,6 +13,8 @@ guacamole) CFLAGS="$CFLAGS -DBOARD_GUACAMOLE" ;;
 hotdogg) CFLAGS="$CFLAGS -DBOARD_HOTDOGG" ;;
 *) echo "unknown BOARD=$BOARD" >&2; exit 1 ;;
 esac
+# ANDROID_DEBUG=1: the Android path keeps its text (layout, addresses) and waits 20 s before jumping to Linux.
+[ -z "${ANDROID_DEBUG:-}" ] || CFLAGS="$CFLAGS -DANDROID_DEBUG"
 mkdir -p out
 # The boot picture (tools/mkbootpic.py IMAGE); without one, an empty header: the OS's menu picture is shown instead.
 [ -f out/bootpic.bin ] || python3 ../tools/mkbootpic.py --none

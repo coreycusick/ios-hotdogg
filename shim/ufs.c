@@ -84,6 +84,9 @@ static uint32_t be32(const uint8_t *p)
  * Issue one SCSI command in slot 0: data in (len, the default), data out (scsi_out, only
  * ufs_bootmem_write) or no data. Returns 0 on success, otherwise a code describing the failure stage.
  */
+/* The last SCSI error status and its sense data: status << 24 | sense key << 16 | ASC << 8 | ASCQ (2026-11-28,
+ * hotdogg: every read came back with a status). */
+uint32_t ufs_last_sense;
 static int scsi_out;
 static uint32_t scsi(uint8_t lun, const uint8_t *cdb, unsigned cdb_len, void *buf, uint32_t len,
     uint32_t *ocs_out, uint32_t *status_out)
@@ -136,7 +139,13 @@ static uint32_t scsi(uint8_t lun, const uint8_t *cdb, unsigned cdb_len, void *bu
 		return 2;
 	if (ucd.resp[0] != 0x21)		/* RESPONSE UPIU */
 		return 3;
-	return *status_out ? 4 : 0;
+	if (*status_out) {	/* keep the sense data (fixed format after the 2-byte length at 32): key, ASC, ASCQ */
+		const uint8_t *sd = ucd.resp + 34;
+		ufs_last_sense = (uint32_t)(*status_out & 0xff) << 24 | (uint32_t)(sd[2] & 0x0f) << 16 |
+				 (uint32_t)sd[12] << 8 | sd[13];
+		return 4;
+	}
+	return 0;
 }
 
 static uint32_t read_lun(uint8_t lun, uint32_t lba, uint32_t count, void *buf)
@@ -278,6 +287,34 @@ void test_ufs(void)
 
 static int ufs_taken;
 
+/*
+ * 2026-11-28, hotdogg: after its Android 12 ABL every LUN answers NOT READY, "initializing command required"
+ * (sense 2/04/02): the device is left in a power mode where the logical units are stopped. UFS takes START STOP
+ * UNIT only on the UFS Device well-known LU (UPIU LUN 0xd0), with POWER CONDITION = Active (1) in CDB byte 4,
+ * as Linux's ufshcd_set_dev_pwr_mode does. Sent only when LUN 0 really reports that, so guacamole (whose ABL
+ * leaves the device active) sees no change. ufs_wake_rc: 0xff = not needed, else the SSU's scsi() result.
+ */
+uint32_t ufs_wake_rc = 0xff;
+static void ufs_tur(uint8_t lun);
+static void ufs_wake(void)
+{
+	static const uint8_t tur[6] = { 0x00 };
+	static const uint8_t ssu[6] = { 0x1b, 0, 0, 0, 0x10, 0 };	/* START STOP UNIT, POWER CONDITION = Active */
+	uint32_t ocs, st, rc = 0;
+	for (int i = 0; i < 3; i++) {
+		rc = scsi(0, tur, sizeof(tur), 0, 0, &ocs, &st);
+		if (!rc)
+			return;
+		if (rc == 4 && (ufs_last_sense >> 16 & 0x0f) == 2 && (ufs_last_sense >> 8 & 0xff) == 0x04)
+			break;		/* not ready: start the device */
+	}
+	if (!(rc == 4 && (ufs_last_sense >> 16 & 0x0f) == 2))
+		return;
+	ufs_wake_rc = scsi(0xd0, ssu, sizeof(ssu), 0, 0, &ocs, &st);
+	for (uint8_t lun = 0; lun < 6; lun++)
+		ufs_tur(lun);	/* clears the unit attention the power change leaves */
+}
+
 /* Take over the transfer request list as test_ufs does, quietly. 0 = ready. */
 int ufs_open(void)
 {
@@ -295,6 +332,7 @@ int ufs_open(void)
 	    !(ufs_rd(REG_UTRLRSR) & 1))
 		return 2;
 	ufs_taken = 1;
+	ufs_wake();
 	return 0;
 }
 
@@ -341,22 +379,37 @@ int ufs_find(const char *name, uint8_t *lun_out, uint32_t *first_out, uint32_t *
 	return ufs_find_guid(name, lun_out, first_out, last_out, 0);
 }
 
+/* Per LUN, why the last ufs_find_guid() passed it by (2026-11-28, hotdogg's first run said "no boot_a partition"
+ * though its LUN 4 has one): 0x1000000 | rc header read failed, 0x2000000 no "EFI " signature, 0x3000000 |
+ * entries/size bad header, 0x4000000 | rc entries read failed, 0x5000000 | count not in it. */
+uint32_t ufs_find_diag[6];
+
 int ufs_find_guid(const char *name, uint8_t *lun_out, uint32_t *first_out, uint32_t *last_out, uint8_t *guid)
 {
 	static uint8_t ents[128 * 128] __attribute__((aligned(4096)));
 	for (uint8_t lun = 0; lun < 6; lun++) {
+		uint32_t rc;
 		ufs_tur(lun);
-		if (read_lun(lun, 1, 1, data))
+		if ((rc = read_lun(lun, 1, 1, data))) {
+			ufs_find_diag[lun] = rc == 4 ? 0x10000000 | (ufs_last_sense & 0xffffff) : 0x1000000 | (rc & 0xffffff);
 			continue;
+		}
 		const uint8_t *g = data;
-		if (g[0] != 'E' || g[1] != 'F' || g[2] != 'I' || g[3] != ' ')
+		if (g[0] != 'E' || g[1] != 'F' || g[2] != 'I' || g[3] != ' ') {
+			ufs_find_diag[lun] = 0x2000000 | g[0] | g[1] << 8;
 			continue;
+		}
 		uint32_t nent = g[80] | g[81] << 8 | g[82] << 16, esz = g[84] | g[85] << 8;
 		uint32_t elba = g[72] | g[73] << 8 | g[74] << 16 | (uint32_t)g[75] << 24;
-		if (esz != 128 || nent > 128 || !nent)
+		if (esz != 128 || nent > 128 || !nent) {
+			ufs_find_diag[lun] = 0x3000000 | (nent & 0xfff) << 12 | (esz & 0xfff);
 			continue;
-		if (read_lun(lun, elba, (nent * 128 + BLOCK - 1) / BLOCK, ents))
+		}
+		if ((rc = read_lun(lun, elba, (nent * 128 + BLOCK - 1) / BLOCK, ents))) {
+			ufs_find_diag[lun] = 0x4000000 | (rc & 0xffffff);
 			continue;
+		}
+		ufs_find_diag[lun] = 0x5000000 | nent;
 		for (uint32_t i = 0; i < nent; i++) {
 			const uint8_t *e = ents + i * 128;
 			if (le64(e + 32) && name_is(e, name)) {

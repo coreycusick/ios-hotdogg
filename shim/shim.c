@@ -522,10 +522,20 @@ void shim_main(uint64_t dtb)
 	con_quiet = 1;	/* only the chosen picture until the kernel takes the screen; errors turn text back on */
 	if (choice == 2) {
 		stage = "android";
+#ifdef ANDROID_DEBUG
+		con_quiet = 0;
+		con_clear(BLACK);
+#endif
 		const char *afail = android_boot(dtb);
 		con_quiet = 0;
 		con_clear(BLACK);
 		con_str("ANDROID", afail);
+		if (afail[0] == 'n' && afail[1] == 'o' && afail[3] == 'b') {	/* "no boot_a partition": why, per LUN */
+			con_hex2("UFS LUN0", "", ufs_find_diag[0], "LUN1", ufs_find_diag[1]);
+			con_hex2("UFS LUN2", "", ufs_find_diag[2], "LUN3", ufs_find_diag[3]);
+			con_hex2("UFS LUN4", "", ufs_find_diag[4], "LUN5", ufs_find_diag[5]);
+			con_hex2("UFS SSU", "", ufs_wake_rc, "sense", ufs_last_sense);
+		}
 		bootsel_report(dtb, SLIDER_UNKNOWN, 0);
 		if (memok) {	/* next boot defaults to iOS 27, not to the Android that failed */
 			mem[5] = 0; mem[6] = 0xff;
