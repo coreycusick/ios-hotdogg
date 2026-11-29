@@ -77,6 +77,8 @@ LOW_POOL = [
 ]
 # hotdogg (2026-11-28, from its live /memory node and /proc/iomem): the bootloader's first bank ends at 0xb9900000
 # (guacamole: 0xbbb00000), so the third range stops there; the other three are System RAM on hotdogg as well.
+# Keep 0xc0000000-0xc4000000 out of this pool: the SDX55's 32-bit MHI DMA uses that 64 MiB low-memory window
+# (first 2 MiB for BHI/SBL, remainder reserved for stage-2b rings and Sahara buffers).
 HOTDOGG_LOW_POOL = [(a, 0xb9900000) if (a, b) == (0xace00000, 0xbbb00000) else (a, b) for a, b in LOW_POOL]
 RAM_GB = int(sys.argv[sys.argv.index('--ram') + 1]) if '--ram' in sys.argv else None
 if HOTDOGG:
@@ -467,6 +469,12 @@ def build(seed=None, qemu=False, highmem=False):
     # ADT stays byte-identical and the kernel keeps its built-in guacamole values.
     board = [node('sweet-board', [ph(), ('board', cstr('hotdogg')),
                                   ('battery-design-mah', u32(HOTDOGG_BATTERY_MAH))])] if HOTDOGG and not qemu else []
+    # --hotdogg: RC1's iommu-map and SID base from the live DT (pcie@1c08000), big-endian cells as in the FDT, for
+    # sweet_pcie1.c's BDF-to-SID table (Linux qcom_pcie_config_sid_1_9_0): RID 0x000..0xf00 -> SID 0x1e00..0x1e0f.
+    be32 = lambda *v: struct.pack('>%dI' % len(v), *v)
+    pcie1 = [node('soc', [ph()], [node('qcom,pcie@1c08000', [ph(),
+        ('iommu-map', b''.join(be32(i << 8, 0x26, 0x1e00 + i, 1) for i in range(16))),
+        ('qcom,smmu-sid-base', be32(0x1e00))])])] if HOTDOGG and not qemu else []
     for a, b in GPU_POOL or []:
         assert a % 0x10000 == 0 and b % 0x10000 == 0 and b > a, (hex(a), hex(b))
         assert b <= phys_base or a >= phys_base + mem_size, f'GPU pool {a:#x}-{b:#x} overlaps XNU RAM'
@@ -487,7 +495,7 @@ def build(seed=None, qemu=False, highmem=False):
         ('manufacturer', cstr('Apple Inc.')),
         ('#address-cells', u32(2)),
         ('#size-cells', u32(2)),
-    ], [chosen, defaults, cpus, arm_io, fbcon, buttons, pram] + board + (guac_gpu_node(ph) + guac_haptic_node(ph) if GUACAMOLE and not qemu else []) + product + ([] if qemu else [ufs]))
+    ], [chosen, defaults, cpus, arm_io, fbcon, buttons, pram] + board + pcie1 + (guac_gpu_node(ph) + guac_haptic_node(ph) if GUACAMOLE and not qemu else []) + product + ([] if qemu else [ufs]))
 
 
 if __name__ == '__main__':
