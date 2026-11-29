@@ -57,7 +57,7 @@ merged or cherry-picked between the two.
    getprop ro.build.fingerprint; cat /proc/meminfo | head -2; ls -l /dev/block/by-name/'`.
 2. **Full EDL backup of Android 12** (all partitions incl. bootloaders, firmware, super, boot, dtbo, persist,
    modemst1/2, fsg) before anything else. Local only, never in git (`backup/` is ignored): some hold the IMEI.
-3. Android 12 has no bootloader unlock on this model: downgrade to Android 11 (MSM tool), unlock (patched method;
+3. Android 12 has no bootloader unlock on this model: downgrade to Android 10 (MSM tool), unlock (patched method;
    removes `reserve.img`, so no delta OTAs afterwards). Do this on one phone first.
 4. Optionally restore Android 12 firmware/vendor from the backup (for One UI 4) — only after confirming on hotdogg
    that Android 12's abl keeps an unlocked phone unlocked, and that there is no anti-rollback problem.
@@ -97,3 +97,70 @@ merged or cherry-picked between the two.
 3. `adb pull /vendor/firmware/a640_gmu.bin`, `a630_sqe.fw`, `a640_zap.mdt`, `a640_zap.b00..b02` into
    `research/gpu/fw-hotdogg/`; the AW8697 f0 and its `aw8697_haptic_<f0>.bin` into `dtb/hotdogg/aw8697_haptic.bin`.
 4. Stock `boot.img` and `dtbo.img` from the MSM package (or the EDL backup).
+
+## Unlock and backup (2026-11-28, done)
+- **EDL:** a cable that carries data matters (the first one never showed the phone). Power off fully (fastboot menu
+  "Power off"; a charging screen means it is not off), hold Vol Up + Vol Down, plug in: `QUSB_BULK` / 0x9008.
+  `adb reboot edl` is ignored by stock OxygenOS. Loader: `prog_firehose_ddr.elf` (not `_lite`) from the MSM
+  package's `hotdogg_13_O.01_211012.ops`, decrypted with bkerler's `oppo_decrypt` (`opscrypto.py decrypt`).
+- **edl** (bkerler, 3.62) in its own venv on Homebrew Python 3.12 (macOS's Python 3.9 can't install it). Its
+  `Library/Connection/seriallib.py` needed `termios: ModuleType | None = None` changed to `termios = None`.
+- **Backup** (`backup/edl-a12`, git-ignored): every partition of LUNs 0-5 except userdata (`edl rl dumps
+  --skip=userdata,super --genxml`, 2.9 GB, with rawprogram0-5.xml and each LUN's GPTs), `super.img` (14 GiB,
+  `gDla` at 4096), `SHA256SUMS.txt` (134 files). Includes persist, modemst1/2, fsg, mdm1m9kefs1-3/c.
+- **Unlock:** MSM (Android 10), then OEM unlocking + `fastboot flashing unlock`.
+- **Back to Android 12, still unlocked:** the bootloader's fastboot refuses xbl/abl ("Flashing is not allowed for
+  Critical Partitions"; `flashing unlock_critical` answers "already unlocked"), so the slot-a firmware went in
+  from fastbootd (`fastboot reboot fastboot`): xbl, xbl_config, abl, aop, bluetooth, boot, cmnlib, cmnlib64,
+  devcfg, dsp, dtbo, hyp, imagefv, keymaster, LOGO, mdtp, mdtpsecapp, modem, multiimgoem, qupfw, storsec, tz,
+  uefisecapp, vbmeta, recovery, vbmeta_system from the backup; then super from the bootloader, `fastboot -w`.
+  Never written: devinfo (keeps the unlock), persist, modemst1/2, fsg, mdm EFS, frp, keystore, param, oem_*,
+  secdata, ddr/cdt, fw_ufs*, slot b (still the MSM Android 10 set).
+- Result: Android 12 on slot a, `ro.boot.verifiedbootstate` orange, `ro.boot.flash.locked` 0, fastboot
+  `unlocked: yes`, IMEI present. Android 12's abl shows no unlocked-bootloader warning screen in this state.
+
+## Live data (2026-11-28, Magisk root on stock Android 12; files in backup/, not in git)
+- Board: model "SDX55M MTP 19861 53 54", board-id <8 2>, msm-id <0x169 0x20000>, hw_version 53 (PVT). MemTotal
+  11.3 GiB. System and vendor fingerprints match (super's leftover `*_a-cow` snapshot partitions are harmless).
+- Live `/memory`: 0x80000000-0xb9900000, 0xc0000000-0x3_80000000. The first bank ends at **0xb9900000**
+  (guacamole 0xbbb00000), so `mkadt.py --hotdogg` stops the third low GPU-pool range there (0xace00000-0xb9900000,
+  203 MiB); the other low ranges and the high range 0x3_00000000-0x3_80000000 are System RAM. XNU window
+  0x1_00000000-0x3_00000000 is System RAM.
+- Static reserved-memory as in the table above (modem 0x8dc00000 +50 MiB, etc.); qseecom 0x9e400000,
+  cdsp_sec 0xa4c00000 +60 MiB, mtp_mem 0xac300000 +11 MiB: same places as on guacamole.
+- IMEM restart reason 0x146bf65c and PON at SID0 0x800: the same as guacamole (shim/board.h needs no change).
+- AW8697: f0 169.7 Hz (cali 169.2): `dtb/hotdogg/aw8697_haptic.bin` = vendor `aw8697_haptic_170.bin` (all of
+  hotdogg's RAM tables differ from guacamole's; the full set is in `dtb/hotdogg/haptic-ram/`).
+- GPU firmware from vendor_a in the super backup: SQE and GMU identical to guacamole's, **zap differs**
+  (`a640_zap.mdt`, `.b01`): hotdogg needs its own (`research/gpu/fw-hotdogg/`).
+
+## Partition layout (2026-11-28, written)
+LUN0, 4 KiB sectors (`tools/gpt-split-userdata.py`, from the raw LBA 0-5 / 61409275-61409279 read over EDL):
+
+| Partition | Sectors | Size |
+| --- | --- | --- |
+| `userdata` (entry 21) | 3934120-19456767 | 59.21 GiB (was 219.25; start, type and GUIDs kept) |
+| `ios27` (entry 22) | 19456768-40432383 | 80.02 GiB (80 GiB root + 16 MiB; `ufsroot=ios27`) |
+| `macos` (entry 23) | 40432384-61408250 | 80.02 GiB |
+| (no entry) | 61408251-61409274 | 4 MiB, the boot menu's block (last usable LBA - 1023) |
+
+- Written with `edl ws` (head at LBA 0, tail at 61409275) and read back with `cmp`; old tables in
+  `backup/edl-a12/gpt-lun0/lun0-{head,tail}.bin`. The OnePlus loader takes writes only with edl's OnePlus token
+  (`pk`/`token` on `<program>`, which edl adds itself); a first `ws` came back without writing.
+- **hotdogg's Android 12 ABL fastboot works with 119 partitions** (guacamole's hangs at 119): `getvar
+  partition-size` answers for all three, then `fastboot -w` formatted the smaller userdata.
+
+## First boots (2026-11-28)
+- **Shim:** `fastboot boot` of a BOARD=hotdogg menu image shows the menu; display, keys and touch work.
+  - hotdogg's Android 12 ABL leaves the UFS logical units stopped (sense 2/04/02 "initializing command
+    required" on every LUN): `shim/ufs.c` `ufs_wake` sends START STOP UNIT (Active) to the UFS Device W-LUN
+    (0xd0) when LUN 0 says so. `ufs_find_diag` / `ufs_last_sense` show why a partition search failed.
+  - hotdogg's ABL puts its DTB (0x854fd000) in the top 2 MiB block under hyp: `shim/android.c` then builds
+    Android's ramdisk/DTB/trampoline under ABL's DTB instead.
+  - The Android entry still ends in QUALCOMM CrashDump after the jump into OxygenOS 12's kernel (layout checked
+    on screen with `ANDROID_DEBUG=1 shim/build.sh`; the RAM dump's log area was damaged by the reset). Parked:
+    Android will be a self-built ROM (One UI) later.
+- **iOS 27 boots to the Setup Assistant** ("Hello"), from `tools/hotdogg-mkboot.sh` (FROM= guacamole's
+  gpuirq2 image through `tools/payload-reboard.py`, `mkadt.py --hotdogg --identity d73 --scale2`), with
+  `research/ios27.2/ios27-root-80g-fixed.simg` flashed to `ios27` (`fastboot flash -S 512M ios27 ...`).
+  With `CONSOLE=1` (`-v`) the screen went from the shim's iOS picture to the small Apple logo, without text.
