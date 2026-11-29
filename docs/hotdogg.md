@@ -164,3 +164,151 @@ LUN0, 4 KiB sectors (`tools/gpt-split-userdata.py`, from the raw LBA 0-5 / 61409
   gpuirq2 image through `tools/payload-reboard.py`, `mkadt.py --hotdogg --identity d73 --scale2`), with
   `research/ios27.2/ios27-root-80g-fixed.simg` flashed to `ios27` (`fastboot flash -S 512M ios27 ...`).
   With `CONSOLE=1` (`-v`) the screen went from the shim's iOS picture to the small Apple logo, without text.
+
+## Wi-Fi (2026-11-28, open)
+- wland on hotdogg (userland/wland, board from the ADT's /sweet-board): modem region 0x8dc00000 + 0x3200000 (its
+  modem.mdt loads 0x8dc00000-0x90c00000, 5 MB of segments; guacamole's is 76 MB), cx.lvl vote only (its DT
+  proxy-votes vdd_cx only; an mss.lvl vote never completes), no HOST_CAP; firmware and EFS from hotdogg's own modem_a
+  and LUN5 (tools/hotdogg-wifi-box.sh, SWEETBOX). wland's output reaches the kernel ring with sweetnull=...,wland.
+- Reached: modem up in 100 ms, GLINK/QRTR/rmtfs/pd-mapper/tftp, wlanmdsp.mbn served, WLFW, MSA READY. Then CAP
+  answers QMI error 119 = QMI_ERR_PLAT_CCPM_CLK_INIT_FAILED (hotdogg's icnss: "RF card not present"). Same icnss/BT
+  nodes, rails and voltages as guacamole; HOST_CAP and the mss vote ruled out.
+- On Android the SDX55 (esoc0, PCIe RC1 + MHI, sdx55m/sbl1.mbn) is up at 11 s, WLAN FW ready at 19.9 s.
+  Stopping vendor.mdm_helper or vendor.per_proxy does not take esoc0 offline (pm-service holds subsys_esoc0).
+- `wland mdm` / `up` on hotdogg (userland/wland/mdm.c): esoc's power-on (PM8150L GPIO9 soft-reset pulse, TLMM135
+  ap2mdm-status high, 141 errfatal low): works (GPIO9 was held low since boot), mdm2ap-status stays 0 without
+  PCIe, CAP still 119. Next: the full SDX55 bring-up (PCIe RC1, MHI, SBL over BHI, then its images), needed for
+  cellular anyway.
+
+## SDX55 PCIe1 bring-up (2026-11-28, not yet device-tested)
+- Updated `xnu/ios27/xnu12377-sdx55-pcie.diff` and `bsd/dev/sweet_pcie1.c` in the shared XNU tree. The probe is
+  inert unless `/sweet-board` is present in the ADT; `sweetpcie1=0` opts out, so guacamole is unaffected. TLMM
+  now maps North at 0x03900000 for GPIOs 102-104 and South at 0x03d00000 for 53/135/141/142. Before any TLMM
+  write, it checks every used pin on its selected tile; a CFG=0 and IO=0 result logs `wrong tile?` and aborts
+  the bring-up without writes. PERST
+  is active-low: it is held low while RC1 rails/GDSC/clocks/resets and the DT PHY sequence are set up, and is
+  released high only after modem power-on. The driver reuses the serialized kernel SPMI helper for PM8150L
+  GPIO9 (SID 4, peripheral 0xc8); the helper's allowlist is extended only for GPIO9. GPIO9 pulses low for
+  150 ms, then releases; TLMM GPIO135 is raised after another 150 ms. GPIO142/53 status is logged while waiting
+  up to 2 s for mdm2ap-status (continues on timeout), then PCIe trains and logs endpoint identity/BARs/link.
+  PM8150L GPIO9 register addresses are formed from peripheral base 0xc800 plus register offsets 0x40-0x46;
+  failed writes log the exact register and value.
+  RC sequencing references: OnePlus SM8150 `drivers/pci/host/pci-msm.c` and SM8150 GCC clock/reset definitions.
+- Build: iOS `DEVELOPMENT_ARM64_SWEET`, `obj-ios26-sweet`; kernel at
+  `work/ios-sweet-latest/work/xnu-12377/BUILD/obj-ios26-sweet/DEVELOPMENT_ARM64_SWEET/mach.development.sweet`,
+  20,523,912 bytes, SHA-256 `26f741647e93a2decf72feb289196bfbdda668532ed23605e3059bab6c577a57`. It contains 64
+  `SWEET PCIE1` strings. The userland `mdmload` tool is 50,320 bytes, SHA-256
+  `264f9808f45d80248afee29ccdd46a26c9b6d1c2f7efa15c51d469170650bb20`.
+- Stage 2a code now sizes/assigns BAR0 inside the live-DT RC1 memory window, sets bus 0->1->1 and its bridge window,
+  programs outbound iATU region 1, and logs MHI registers including EE and state. The root-only `/dev/sweetmhi`
+  takes `sbl1.mbn` for BHI; `userland/out/mdmload` is the sender. The local box script includes only the SBL image.
+- **DMA transfer is fail-closed:** the live DT maps RC1 requester IDs through apps-SMMU streams 0x1e00-0x1e0f.
+  DT does not reveal whether the ABL left those streams bypassed, translated or faulting. No SMMU registers are read
+  or written by this build; BHI transfer returns EPERM unless `sweetpcie1dma=1` is explicitly set after verifying
+  bypass. Do not enable it before that check. A transfer has not been run, so no SBL EE transition is confirmed.
+- Stage 2b Sahara/MHI support is implemented locally but has not been device-tested. The driver sets up a control
+  event ring plus a Sahara event ring and channels 2/3 in the reserved low pool, exposes root-only
+  `/dev/sweetmhi_sahara` read/write, and logs MHI state, EE, ring completions and transfer completions. The userland
+  server handles only HELLO, READ_DATA/READ_DATA_64, END_OF_IMAGE_TX and DONE; unknown messages stop the transfer.
+  Firmware reads are read-only; EFS and mdmddr are only served, never modified. The code waits up to 30 seconds
+  after DONE for AMSS/mission EE and mdm2ap-status high, then lets wland continue. No phone write or Stage 2b test
+  was performed. Firmware and dumps remain local and are not in the patch.
+- **Low DMA pool:** hotdogg XNU manages RAM starting at 0x1_00000000, while Linux's SDX55 MHI profile declares
+  `dma_data_width = 32`. Reserve 0xc0000000-0xc4000000 (64 MiB of live `/memory` System RAM outside XNU's window)
+  for MHI: 0xc0000000-0xc0200000 is the persistent, uncached BHI/SBL mapping; 0xc0200000-0xc4000000 is held for
+  stage-2b MHI rings and Sahara buffers. The hotdogg GPU pool starts at 0xc4000000, so this range must stay out of
+  future GPU pool changes. The only other fixed pools found are wland at 0xe0000000, GPU zap metadata at
+  0xf0000000, and adspd FastRPC at 0xfd800000-0xfe9xxxxx; none overlap the MHI range.
+- Rebuilt `mach.development.sweet` from the shared XNU tree with the fixed low MHI pool. It maps the first 2 MiB
+  uncached at 0xc0000000, copies userspace input through a temporary kernel bounce buffer, writes BHI address-high
+  as 0 and address-low as 0xc0000000, retains the mapping for kernel lifetime, and preserves the contents through
+  the PBL-to-SBL transition.
+  Build succeeded; `sweet_pcie1.c` has only generated reserved-identifier warnings. Kernel SHA-256
+  `3c17d88faa754b56035b1d79816c11014b553e372b70def9ff96a2fee3de749a`; log:
+  `xnu12377-hotdogg-mhi-lowpool-build.log`. No firmware transfer or phone write was run.
+- Follow-up: `PCIE1_MHI_GLOBAL` is now zero so host-side MHI offsets are read from BAR0 directly. Before checking
+  BHIOFF, the driver logs BAR0 offsets 0x00-0x4c (20 words) in two lines; the existing BHI bounds check remains
+  against BAR0's 4 KiB size. Updated `xnu/ios27/xnu12377-sdx55-pcie.diff` from the current driver source and rebuilt
+  `mach.development.sweet` successfully (20,524,016 bytes, SHA-256
+  `ce714954bd16102d4e94d408fdab940eeb38e9cae448d21e53640985e8f00a14`). Log:
+  `xnu12377-hotdogg-mhi-offset-build.log`. No device test or phone write was run.
+- Compile-only fixes in `sweet_pcie1.c`: include `<sys/uio_internal.h>` for the full `struct uio` definition and use
+  `uio_resid_64`. The only warnings from this driver are four reserved-identifier warnings generated by XNU's
+  lock-startup macros. Build log: `xnu12377-hotdogg-mhi-stage2a-build.log`. No phone access or firmware transfer was
+  performed.
+
+
+## SDX55 Stage 2b local build (2026-11-28, not device-tested)
+- `bsd/dev/sweet_pcie1.c` now reserves the Stage 2b region starting at 0xc0200000 (62 MiB of the already excluded
+  0xc0000000-0xc4000000 low pool), maps it uncached, and holds MHI channel/event/command contexts, rings, and transfer
+  buffers there. Channels 2/3 are used for Sahara UL/DL; `/dev/sweetmhi_sahara` is root-only and available only on
+  hotdogg when `sweetpcie1dma=1`. The MHI status ioctl refreshes events so the userland DONE wait can observe EE/state.
+  Userland `mdm.c` serves the SDX55 image table and the read-only EFS/mdmddr backups; qdsp6sw can be one file or
+  concatenated `.0` + `.1`, read as one image by offset. After DONE, it waits at most 30 seconds for AMSS and
+  mdm2ap-status high before continuing WLAN startup. This is untested on hardware; MHI channel/context details and
+  Sahara packet behavior still need a device run.
+- The requested 48 MiB qdsp chunk made part 1 exceed SWEETBOX's 64 MiB maximum (82,363,392 bytes). With approval,
+  `tools/hotdogg-wifi-box.sh` now splits qdsp at 32 MiB: `outputs/hotdogg-sdx55-stage2b-part1.img` contains base
+  files plus a 32 MiB `.0` (65,586,176 bytes, SHA-256 `f2c2b051c2fd71eca92aa40a0e272efa567f1b71bdc58a5c344294a0b847853d`), and
+  `...part2.img` contains the remaining `.1` (50,536,960 bytes, SHA-256 `a837abfc26d851c77ebd305983fd07b056fe643e8461ed9ef0d1a81daa310129`). Both are below 64 MiB; the packer still refuses
+  boxes over the limit. Both are local outputs; modem firmware/EFS remain out of git.
+- iOS `DEVELOPMENT_ARM64_SWEET` kernel was built from the shared XNU tree at
+  `work/ios-sweet-latest/work/xnu-12377/BUILD/obj-ios26-sweet/DEVELOPMENT_ARM64_SWEET/mach.development.sweet`
+  (20,526,008 bytes, SHA-256 `95925fc33c0772f4a900cbb3110b77a550c631f179d212ffd16731c20cb0c1f3`). Build log:
+  `xnu12377-hotdogg-mhi-stage2b-build.log`. The cdev status output uses `bcopy` rather than an unaligned typed
+  pointer store. The remaining `sweet_pcie1.c` warnings are XNU reserved-identifier warnings emitted by its allocation
+  macros; no compile errors.
+- `userland/out/wland` was rebuilt and ad-hoc signed (248,096 bytes, SHA-256 `66432a773b31092a1a8379dc936f791a357ffacf35d09272bdb1418c641ecfb8`).
+  Existing unrelated warnings remain in `wland.c` (two missing-field initializers) and `radio.c` (operator
+  parentheses). No build or device interaction was performed on the phone.
+
+## PCIe1 / SDX55 parked (2026-11-28)
+- Off by default: `tools/hotdogg-mkboot.sh` adds `sweetpcie1=0`; `PCIE1=1` builds with `sweetpcie1dma=1` instead.
+  wland's boot job no longer powers or loads the SDX55 (`wland mdm`, `wland mdm-sbl` remain for manual tests).
+- Where it got to: link up (17cb:0306, Gen3 x2), BAR0/MHI registers read, apps-SMMU SIDs 0x1e00 and 0x1e01 through
+  translation-off banks (exact SMRs only; masked ones read back 0), SBL over BHI from the 0xc0000000 pool reached
+  EE=1 once (kernel ce714954). Later BHI loads fail with code 0xef120700 (image read back intact, not explained), and
+  from a full power-off the PCIe1 path resets the phone (with sweetpcie1=0 it boots).
+- Wi-Fi does not depend on it: CAP error 119 is icnss's "RF card not present" (the WCN3990), per hotdogg's Android
+  kernel strings; the WLAN DT (supplies, voltages, BT node, RF clock users) is identical to guacamole's.
+
+## Wi-Fi parked (2026-11-28)
+- CAP still answers 119 (icnss: "RF card not present"). Ruled out on device: the WCN3990 supplies and clock are
+  really on (`wland vregs`, read-only, runs in the boot job: L1a 752 mV, L7a 1800 mV, L2c 1304 mV, L11c 3104 mV
+  all status 0x87, RF_CLK2 on); turning RF_CLK1 on as well changes nothing (tested, vote removed again). wland's QMI
+  order matches hotdogg's Android icnss (ind register, MSA info, MSA ready, CAP).
+- hotdogg's wlanmdsp is WLAN.HL.3.2.0-00407 (guacamole: 3.2.0.c2-00011). Its strings place the failure in CCPM
+  clock init talking to the RF chip ("ccpm_rf_xo_enable: error in reading xo_type", "ccpm_rfactrl_wsi_test failed").
+- On Android, hotdogg's kernel calls itself an APQ platform and pm-service loads the SoC modem (13.0 s) only after
+  the SDX55 is up (11 s). Next real step, if resumed: trace Android (icnss/QMI and the MPSS's own logs) instead of
+  guessing from iOS.
+- Tried guacamole's wlanmdsp (WLAN.HL.3.2.0.c2-00011, same Qualcomm signing chain) on hotdogg: the MPSS loads it,
+  CAP still answers 119. So not the WLAN firmware build: hotdogg's MPSS (APQ-platform build) or board state that
+  Android sets up. Boxes: shim/out/hotdogg-wlanfw-guac.img / hotdogg-wlanfw-own.img (git-ignored).
+
+## Wi-Fi needs the SDX55 (2026-11-29, proven)
+- Android 12 (Magisk boot) with dtbo_a's `qcom,mdm3` compatible changed (`backup/dtbo_a-nosdx55.img`, so esoc never
+  powers the SDX55): icnss logs `QMI Server Connected`, then `icnss_qmi: RF card not present`, cnss-daemon
+  `RF card Not Present`: the same CAP error 119 as under iOS. Wi-Fi on hotdogg depends on the SDX55 running.
+- So the PCIe1 / SDX55 bring-up is back on: wland's boot job powers and loads it again; boot images need `PCIE1=1`
+  (`tools/hotdogg-mkboot.sh`). Open: the cold-boot reset in the PCIe1 path, BHI code 0xef120700 after the first
+  SBL load, then Sahara to mission mode.
+
+## Wi-Fi radio up on hotdogg (2026-11-29)
+- Kernel c3f917e6 (on-demand SDX55 power/link/BHI, cacheable pool + PoC clean, RC windows/BARs disabled,
+  BDF-to-SID table programmed as Linux 1_9_0; RC1 iommu-map in the ADT via mkadt --hotdogg) + wland sending the
+  full sbl1.mbn (548056 B; its hash segment sits at 0x84000, so no 512 KiB cut): BHI success, EE=1 (SBL).
+- With the SDX55 in SBL, WLFW CAP passes (chip 0x30224), FW READY, WMI READY, passive scans hear ~30 networks and
+  hand them to wifid. Boot image: `PCIE1=1 tools/hotdogg-mkboot.sh` (+ `sweetpcie1sync=1` while debugging).
+- Open: right after SBL the link drops (MHI regs read 0xffffffff), so Sahara never runs (cellular needs it); the
+  WLAN firmware on the phone is still guacamole's wlanmdsp from the A/B test (works; hotdogg-wlanfw-own.img restores).
+
+## Wi-Fi working on hotdogg (2026-11-29)
+- Joins from Settings and gets a DHCP lease in bridge mode (`PCIE1=1 tools/hotdogg-mkboot.sh`, sweetwifid=1).
+- Last two fixes: wland loads hotdogg's own board file `2bdwlan.t0a` (Android's persist/bdwlan.bin, md5 in
+  ro.vendor.oplus.wifi.bdfver; added to tools/hotdogg-wifi-box.sh), and the root's
+  /var/preferences/SystemConfiguration/preferences.plist had no NetworkServices/Sets/CurrentSet, so configd never
+  ran DHCP on en0. Installed a default set "Automatic" with one "Wi-Fi" service on en0 (IPv4 DHCP, IPv6
+  Automatic); the old file is kept as preferences.plist.pre-wifisvc. A fresh hotdogg root needs the same.
+- Debug fallback: `WIFID=0` boot image (no /dev/wlan): wland's own DHCP on a utun (ipnet.c), SSH works, Settings
+  doesn't show the link.
