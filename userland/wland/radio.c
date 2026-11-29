@@ -85,8 +85,15 @@ static int sid_match(uint32_t smr, uint32_t sid, uint32_t mask)
 	return ((id ^ sid) & ~(m | mask) & 0x7fff) == 0;
 }
 
-int smmu_wlan_identity(void)
+/*
+ * A DMA stream SID/MASK through a translation-off context bank (device addresses = physical), the way ABL's
+ * own streams and our USB stream run. An SMR that already covers SID is kept and checked instead. 0 = in place.
+ * 2026-11-28: also hotdogg's PCIe RC1 (SDX55 MHI), whose SIDs 0x1e00..0x1e0f the bootloader leaves unmatched while
+ * sCR0.USFCFG makes unmatched streams fault.
+ */
+int smmu_identity(const char *name, uint32_t sid, uint32_t sid_mask)
 {
+	int ok;
 	uint64_t s = SMMU_PA;
 	uint32_t id0 = rd32(s + 0x20), id1 = rd32(s + 0x24);
 	uint32_t nsmr = id0 & 0xff, ncb = id1 & 0xff;
@@ -105,13 +112,13 @@ int smmu_wlan_identity(void)
 		}
 		if (((s2cr >> 16) & 3) == 0)
 			used[(s2cr & 0xff) / 64] |= 1ull << ((s2cr & 0xff) % 64);
-		if (sid_match(smr, WLAN_SID, WLAN_SID_MASK)) {
+		if (sid_match(smr, sid, sid_mask)) {
 			uint32_t c = s2cr & 0xff;
 			uint64_t cbp = s + (uint64_t)npage * psize + (uint64_t)c * psize;
-			printf("smmu: SMR%u %08x already matches %#x: S2CR %08x, CB%u SCTLR %08x CBAR %08x\n", i, smr,
-			       WLAN_SID, s2cr, c, rd32(cbp), rd32(s + psize + 4 * c));
-			smmu_done = ((s2cr >> 16) & 3) == 0 && !(rd32(cbp) & 1);
-			return smmu_done ? 0 : -1;
+			printf("smmu: %s: SMR%u %08x already matches %#x: S2CR %08x, CB%u SCTLR %08x CBAR %08x\n", name, i, smr,
+			       sid, s2cr, c, rd32(cbp), rd32(s + psize + 4 * c));
+			ok = ((s2cr >> 16) & 3) == 0 && !(rd32(cbp) & 1);
+			return ok ? 0 : -1;
 		}
 	}
 	/* lowest free bank that nothing points at and nobody set up (the top ones may be secure) */
@@ -123,7 +130,7 @@ int smmu_wlan_identity(void)
 		}
 	}
 	if (slot < 0 || cb < 0 || (uint64_t)(npage + cb + 1) * psize > SMMU_SIZE) {
-		printf("smmu: no free SMR/bank (SMR %d, bank %d)\n", slot, cb);
+		printf("smmu: %s: no free SMR/bank (SMR %d, bank %d)\n", name, slot, cb);
 		return -1;
 	}
 	uint64_t gr1 = s + psize, cbp = s + (uint64_t)npage * psize + (uint64_t)cb * psize;
@@ -138,16 +145,45 @@ int smmu_wlan_identity(void)
 	wr32(gr1 + 4 * cb, CB_CBAR);
 	wr32(cbp, CB_SCTLR);				/* SCTLR last */
 	wr32(s + 0xc00 + 4 * slot, (uint32_t)cb);	/* S2CR: translate (type 0) through this bank */
-	wr32(s + 0x800 + 4 * slot, (1u << 31) | (WLAN_SID_MASK << 16) | WLAN_SID);	/* SMR valid last */
+	wr32(s + 0x800 + 4 * slot, (1u << 31) | (sid_mask << 16) | sid);	/* SMR valid last */
 	wr32(s + 0x70, 0);				/* sTLBGSYNC */
 	for (int i = 0; i < 1000 && (rd32(s + 0x74) & 1); i++)
 		delay_ms(1);
 	uint32_t smr = rd32(s + 0x800 + 4 * slot), s2cr = rd32(s + 0xc00 + 4 * slot);
-	smmu_done = (smr >> 31) && sid_match(smr, WLAN_SID, WLAN_SID_MASK) && ((s2cr >> 16) & 3) == 0 &&
+	ok = (smr >> 31) && sid_match(smr, sid, sid_mask) && ((s2cr >> 16) & 3) == 0 &&
 		    (s2cr & 0xff) == (uint32_t)cb;
-	printf("smmu: WLAN %#x/%#x -> CB%d via SMR%d: SMR %08x S2CR %08x SCTLR %08x CBAR %08x -> %s\n", WLAN_SID,
-	       WLAN_SID_MASK, cb, slot, smr, s2cr, rd32(cbp), rd32(gr1 + 4 * cb), smmu_done ? "ok" : "NOT as written");
+	printf("smmu: %s %#x/%#x -> CB%d via SMR%d: SMR %08x S2CR %08x SCTLR %08x CBAR %08x -> %s\n", name, sid,
+	       sid_mask, cb, slot, smr, s2cr, rd32(cbp), rd32(gr1 + 4 * cb), ok ? "ok" : "NOT as written");
+	return ok ? 0 : -1;
+}
+
+int smmu_wlan_identity(void)
+{
+	smmu_done = smmu_identity("WLAN", WLAN_SID, WLAN_SID_MASK) == 0;
 	return smmu_done ? 0 : -1;
+}
+
+/*
+ * Read-only: the SMMU's global fault state (sGFSR 0x48, sGFSYNR0-2 0x50-0x58, sGFAR 0x40) and the FSR/FAR of every
+ * bank an SMR for SID..SID+N-1 points at. An unmatched stream (sCR0.USFCFG) shows as sGFSR bit 1 (USF) with its
+ * stream ID in sGFSYNR1 [15:0].
+ */
+void smmu_fault_dump(const char *why, uint32_t sid, unsigned n)
+{
+	uint64_t s = SMMU_PA;
+	uint32_t id0 = rd32(s + 0x20), id1 = rd32(s + 0x24), nsmr = id0 & 0xff;
+	uint32_t psize = (id1 >> 31) ? 0x10000 : 0x1000, npage = 1u << (((id1 >> 28) & 7) + 1);
+	printf("smmu fault (%s): sGFSR %08x sGFSYNR0 %08x sGFSYNR1 %08x sGFSYNR2 %08x sGFAR %08x%08x\n", why,
+	       rd32(s + 0x48), rd32(s + 0x50), rd32(s + 0x54), rd32(s + 0x58), rd32(s + 0x44), rd32(s + 0x40));
+	for (uint32_t i = 0; i < nsmr && i < 128; i++) {
+		uint32_t smr = rd32(s + 0x800 + 4 * i);
+		if (!(smr >> 31) || (smr & 0x7fff) < sid || (smr & 0x7fff) >= sid + n)
+			continue;
+		uint32_t c = rd32(s + 0xc00 + 4 * i) & 0xff;
+		uint64_t cbp = s + (uint64_t)npage * psize + (uint64_t)c * psize;
+		printf("smmu fault (%s): SMR%u %08x CB%u FSR %08x FSYNR0 %08x FAR %08x%08x\n", why, i, smr, c, rd32(cbp + 0x58),
+		       rd32(cbp + 0x68), rd32(cbp + 0x64), rd32(cbp + 0x60));
+	}
 }
 
 /* ---------------------------------------------------------------- copy engines */
@@ -1659,9 +1695,35 @@ static int w_tx_ether(const uint8_t *e, uint32_t len, int clear)
 	return htt_tx_frame(f, len - 14 + 32, clear);
 }
 
+/* 2026-11-29 (hotdogg DHCP): one line per DHCP frame each way: message type (option 53), xid, ports, result */
+static void dhcp_trace(const char *dir, const uint8_t *e, uint32_t len, int rc)
+{
+	if (len < 14 + 20 + 8 + 240 || e[12] != 0x08 || e[13] != 0x00 || e[14 + 9] != 17)
+		return;
+	uint32_t ihl = (e[14] & 0xf) * 4, u = 14 + ihl;
+	if (len < u + 8 + 240)
+		return;
+	unsigned sp = e[u] << 8 | e[u + 1], dp = e[u + 2] << 8 | e[u + 3];
+	if (!((sp == 67 || sp == 68) && (dp == 67 || dp == 68)))
+		return;
+	const uint8_t *b = e + u + 8;
+	uint32_t blen = len - u - 8, type = 0;
+	for (uint32_t i = 240; i + 1 < blen && b[i] != 255;) {
+		if (b[i] == 0) { i++; continue; }
+		if (b[i] == 53 && i + 2 < blen)
+			type = b[i + 2];
+		i += 2 + b[i + 1];
+	}
+	static const char *names[] = { "?", "DISCOVER", "OFFER", "REQUEST", "DECLINE", "ACK", "NAK", "RELEASE", "INFORM" };
+	LOG("dhcp %s: %s xid %02x%02x%02x%02x %u->%u len %u bcast %u%s", dir, type < 9 ? names[type] : "?", b[4], b[5], b[6], b[7],
+	    sp, dp, len, (e[0] & e[1] & e[2] & e[3] & e[4] & e[5]) == 0xff, rc < 0 ? " (tx refused)" : "");
+}
+
 int radio_tx_ether(const uint8_t *e, uint32_t len)
 {
-	return s_state == S_UP ? w_tx_ether(e, len, 0) : -1;
+	int rc = s_state == S_UP ? w_tx_ether(e, len, 0) : -1;
+	dhcp_trace("tx", e, len, rc);
+	return rc;
 }
 
 /* ---- the join, step by step from the poll loop */
@@ -2038,6 +2100,7 @@ static void sta_rx_native(const uint8_t *f, uint32_t len)
 		w_eapol_rx(e, 14 + plen);
 		return;
 	}
+	dhcp_trace("rx", e, 14 + plen, 0);
 	if (s_state == S_UP && radio_rx_hook) {
 		rx_up++;
 		radio_rx_hook(e, 14 + plen);

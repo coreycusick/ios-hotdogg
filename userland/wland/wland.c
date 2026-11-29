@@ -20,6 +20,8 @@
  *   wland shutdown          PAS shutdown of the modem
  *   wland boot              power votes + PAS boot of the modem + wait for ready
  *   wland smmu              the WLAN DMA stream through a translation-off SMMU bank (radio.c)
+ *   wland vregs             read-only: PMIC state of the WCN3990 supplies and RF clocks (mdm.c)
+ *   wland mdm-sbl           hotdogg: PCIe1 SMMU streams, then the SDX55 SBL through /dev/sweetmhi (mdm.c)
  *   wland up [SECS]         all of it from a fresh boot, then the radio: copy engines, WMI, passive scans
  *   wland auto              the boot job (launchd org.iosonpixel.wland): `up 0` once per phone boot, log in
  *                           /var/local/wland.log (last boot's: .prev); off with /var/local/wland.off or sweetwifi=0
@@ -48,6 +50,7 @@
 #include "bridge.h"
 #include "dms.h"
 #include "gnss.h"
+#include "mdm.h"
 
 /* cmd-db aux levels (as in the GPU's arc votes) */
 /* Every cmd-db entry: name, RPMh slave (3 ARC, 4 VRM, 5 BCM), address. */
@@ -804,7 +807,20 @@ static int up(unsigned secs)
 	printf("wland up: memory limit 2048 MB -> %d\n", auto_memlimit());
 	if (smmu_wlan_identity())
 		printf("up: no WLAN SMMU stream: the radio will not start\n");
-	if (wlan_power() || smp2p_create() || boot_modem())
+	/*
+	 * hotdogg: WLAN needs the SDX55 (5G modem) running. Proven on Android 2026-11-29: with the SDX55 node removed from
+	 * the DT overlay, OOS12's icnss gets the same CAP error 119 ("RF card not present"). Power it, then load it (mdm.c:
+	 * SBL over BHI, then Sahara; needs the kernel's PCIe1 bring-up, sweetpcie1dma=1).
+	 */
+	if (is_hotdogg() && mdm_power_on())
+		printf("up: SDX55 power-on failed, going on without it\n");
+	if (is_hotdogg() && mdm_load_sbl())
+		printf("up: SDX55 not loaded, going on without it\n");
+	if (wlan_power())
+		return 1;
+	if (is_hotdogg())
+		mdm_vregs();
+	if (smp2p_create() || boot_modem())
 		return 1;
 	return net(secs) ? 1 : 0;
 }
@@ -907,8 +923,15 @@ int main(int argc, char **argv)
 	 * hotdogg (2026-11-28): its 2023 WLAN firmware accepts ath10k's HOST_CAP (guacamole's answers NOT_SUPPORTED)
 	 * and then refuses CAP (QMI error 119): send what its own icnss sends, which never includes HOST_CAP.
 	 */
-	if (is_hotdogg())
+	if (is_hotdogg()) {
 		setenv("WLFW_NO_HOSTCAP", "1", 0);
+		/*
+		 * hotdogg's board file (2026-11-29): Android loads /mnt/vendor/persist/bdwlan.bin, whose md5
+		 * (ro.vendor.oplus.wifi.bdfver f08240f6...) is the modem image's 2bdwlan.t0a, not guacamole's bdwlan.b0e:
+		 * with b0e the join and WPA2 work but DHCP never gets an answer.
+		 */
+		setenv("WLFW_BDF", "2bdwlan.t0a", 0);
+	}
 	pm_init();
 	if (smem_init())
 		return 1;
@@ -965,6 +988,12 @@ int main(int argc, char **argv)
 		return smmu_wlan_identity() ? 1 : 0;
 	} else if (!strcmp(c, "cmddb")) {
 		cmddb_list();
+	} else if (!strcmp(c, "mdm")) {
+		return mdm_power_on() ? 1 : 0;
+	} else if (!strcmp(c, "vregs")) {
+		mdm_vregs();
+	} else if (!strcmp(c, "mdm-sbl")) {
+		return mdm_load_sbl() ? 1 : 0;
 	} else if (!strcmp(c, "wlan-power")) {
 		return wlan_power() ? 1 : 0;
 	} else if (!strcmp(c, "boot")) {

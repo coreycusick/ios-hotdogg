@@ -4,6 +4,10 @@
 
 /* The WLAN DMA stream (apps SMMU 0x640/0x1) through a translation-off bank; before the modem boots. 0 = ok. */
 int smmu_wlan_identity(void);
+/* any stream SID/MASK through a translation-off bank (radio.c); NAME for the log. 0 = in place. */
+int smmu_identity(const char *name, uint32_t sid, uint32_t sid_mask);
+/* read-only: SMMU global fault registers and the banks of SMRs for SID..SID+N-1 */
+void smmu_fault_dump(const char *why, uint32_t sid, unsigned n);
 int radio_start(void);		/* after WLFW mission mode: copy engines, HTC, then WMI/HTT/scan from radio_poll */
 void radio_poll(void);		/* called from the link's idle loop */
 void radio_summary(void);	/* the networks heard so far */
