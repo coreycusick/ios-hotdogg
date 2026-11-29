@@ -75,6 +75,9 @@ LOW_POOL = [
     (0xace00000, 0xbbb00000),    # 237 MiB
     (0xa0000000, 0xa4c00000),    # 76 MiB
 ]
+# hotdogg (2026-11-28, from its live /memory node and /proc/iomem): the bootloader's first bank ends at 0xb9900000
+# (guacamole: 0xbbb00000), so the third range stops there; the other three are System RAM on hotdogg as well.
+HOTDOGG_LOW_POOL = [(a, 0xb9900000) if (a, b) == (0xace00000, 0xbbb00000) else (a, b) for a, b in LOW_POOL]
 RAM_GB = int(sys.argv[sys.argv.index('--ram') + 1]) if '--ram' in sys.argv else None
 if HOTDOGG:
     GUACAMOLE = True
@@ -92,7 +95,7 @@ if RAM_GB is not None:
     (HIGH_PHYS_BASE, HIGH_MEM_SIZE), high = RAM_LAYOUTS[RAM_GB]
     assert HIGH_PHYS_BASE + HIGH_MEM_SIZE == high[0] and high[1] == 0x80000000 + (RAM_GB << 30)
     if HOTDOGG or RAM_GB != 8:
-        GPU_POOL = [high] + LOW_POOL
+        GPU_POOL = [high] + (HOTDOGG_LOW_POOL if HOTDOGG else LOW_POOL)
     if HOTDOGG or RAM_GB != 8:
         print(f"warning: the {RAM_GB} GB layout{' on hotdogg' if HOTDOGG else ''} has not run on a phone yet "
               "(check its /proc/iomem)", file=sys.stderr)
