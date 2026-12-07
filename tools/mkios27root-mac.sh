@@ -9,21 +9,42 @@
 #
 #   tools/mkios27root-mac.sh [SIZE]        (SIZE default 30g)  -> research/ios27.2/ios27-root.cdr (raw)
 #
+# Environment (2026-11-29, for other boards; the defaults build guacamole's root as before):
+#   IOS27_RESEARCH=DIR  the tars, overlays and extras/ (default research/ios27.2 beside tools/)
+#   ROOT_NAME=NAME      output DIR/NAME.{sparseimage,cdr,simg} (default ios27-root)
+#   EXTRAS_FW=DIR       the firmware tree instead of extras/fw (tools/hotdogg-extras.sh makes hotdogg's)
+#   USERLAND_OUT=DIR    the built userland (default userland/out beside tools/)
+#   METAL_BUNDLE=DIR    the NativeAdrenoMetal.bundle build
+#   HANDMADE=TAR        a phone's by-hand state (var/..., System/...) laid over the image last
+#   FS=apfs             2026-12-07: a case-sensitive APFS container instead of HFS+ -> NAME.apfs (the bare container,
+#                       cut from the GPT image by tools/apfs-container-extract.py) for a root file on userdata
+#
 # Needs sudo (ownership). Writes nothing to the phone.
 set -euo pipefail
 TOOLS="$(cd "$(dirname "$0")" && pwd)"
-cd "$(dirname "$0")/../research/ios27.2"
+cd "${IOS27_RESEARCH:-$TOOLS/../research/ios27.2}"
+NAME=${ROOT_NAME:-ios27-root}
+# OUT_DIR=DIR (2026-12-07): put the images (sparseimage, .cdr / .apfs) there instead of next to the tars, e.g. on
+# the external SSD when the internal disk is short of space.
+if [ -n "${OUT_DIR:-}" ]; then
+	mkdir -p "$OUT_DIR"
+	NAME="$(cd "$OUT_DIR" && pwd)/$NAME"
+fi
 size=${1:-30g}
 R=/tmp/ios27-root
 for f in os-root.tar systemos-cryptex.tar appos-cryptex.tar overlay/os-root-lowered.tar \
 	overlay/systemos-cryptex-lowered.tar overlay/appos-cryptex-lowered.tar overlay/dsc-lowered-0.tar \
 	overlay/driverkit-dsc-lowered.tar; do
-	[ -f "$f" ] || { echo "missing research/ios27.2/$f" >&2; exit 1; }
+	[ -f "$f" ] || { echo "missing $PWD/$f" >&2; exit 1; }
 done
-[ ! -e ios27-root.sparseimage ] || { echo "ios27-root.sparseimage exists: remove it first" >&2; exit 1; }
+[ ! -e "$NAME.sparseimage" ] || { echo "$PWD/$NAME.sparseimage exists: remove it first" >&2; exit 1; }
 
-hdiutil create -size "$size" -type SPARSE -fs "Case-sensitive Journaled HFS+" -layout NONE -volname iOSRoot27 ios27-root
-hdiutil attach -owners on -nobrowse -mountpoint "$R" ios27-root.sparseimage
+if [ "${FS:-hfs}" = apfs ]; then
+	hdiutil create -size "$size" -type SPARSE -fs "Case-sensitive APFS" -volname iOSRoot27 "$NAME"
+else
+	hdiutil create -size "$size" -type SPARSE -fs "Case-sensitive Journaled HFS+" -layout NONE -volname iOSRoot27 "$NAME"
+fi
+hdiutil attach -owners on -nobrowse -mountpoint "$R" "$NAME.sparseimage"
 trap 'hdiutil detach "$R" >/dev/null 2>&1 || true' EXIT
 
 x() {	# extract tar $1 into $2 as root, keeping owners and modes, without macOS AppleDouble files
@@ -164,17 +185,20 @@ echo "GPU: shader priming list installed"
 #   userland/out/wland, userland/out/netsvc                         -> /var/local/bin; launchd job com.sweet.wland
 #   userland/out/sweet-displayd                                      -> /var/local/bin; launchd job com.sweet.displayd
 #   userland/out/sweet-gnssfeed                                      -> /var/local/bin; launchd job com.sweet.gnssfeed
+#   userland/out/rebootbl                                            -> /var/local/bin + /var/jb/usr/bin link (no job)
 #   userland/out/sweet-bars                                          -> /var/local/bin; launchd job com.sweet.bars
 #   userland/out/HakiosAudio.driver                                  -> system HAL plugin; ADSP job only if TFA container exists
 X="$PWD/extras"
-U="$TOOLS/../userland/out"
+XF=${EXTRAS_FW:-$X/fw}
+U=${USERLAND_OUT:-$TOOLS/../userland/out}
+echo "firmware tree: $XF; userland: $U"
 jobs=()
-if [ -d "$X/fw/gpu" ]; then
+if [ -d "$XF/gpu" ]; then
 	sudo install -d -m 0755 "$R/usr/standalone/firmware/sweet"
-	sudo cp -R "$X/fw/gpu/." "$R/usr/standalone/firmware/sweet/"
+	sudo cp -R "$XF/gpu/." "$R/usr/standalone/firmware/sweet/"
 	sudo chown -R 0:0 "$R/usr/standalone/firmware/sweet"
 	sudo find "$R/usr/standalone/firmware/sweet" -type f -exec chmod 0644 {} \;
-	echo "GPU firmware: $(cd "$X/fw/gpu" && find . -type f | wc -l | tr -d ' ') files -> /usr/standalone/firmware/sweet"
+	echo "GPU firmware: $(cd "$XF/gpu" && find . -type f | wc -l | tr -d ' ') files -> /usr/standalone/firmware/sweet"
 fi
 bs="$X/bootstrap-ssh-iphoneos-arm64.tar.zst"
 if [ -f "$bs" ]; then
@@ -233,11 +257,11 @@ fi
 if [ -f "$U/wland" ] && [ -f "$U/netsvc" ]; then
 	sudo install -d -m 0755 "$R/private/var/local/bin"
 	sudo install -m 0755 "$U/wland" "$U/netsvc" "$R/private/var/local/bin/"
-	if [ -d "$X/fw" ]; then
+	if [ -d "$XF" ]; then
 		sudo mkdir -p "$R/private/var/local/fw"
-		sudo cp -R "$X/fw/." "$R/private/var/local/fw/"
+		sudo cp -R "$XF/." "$R/private/var/local/fw/"
 		sudo chown -R 0:0 "$R/private/var/local/fw"
-		echo "firmware: $(cd "$X/fw" && find . -type f | wc -l | tr -d ' ') files -> /var/local/fw"
+		echo "firmware: $(cd "$XF" && find . -type f | wc -l | tr -d ' ') files -> /var/local/fw"
 	else
 		echo "WARNING: no extras/fw: wland cannot boot the modem" >&2
 	fi
@@ -251,6 +275,14 @@ if [ -f "$U/sweet-displayd" ]; then
 	sudo install -m 0755 "$U/sweet-displayd" "$R/private/var/local/bin/sweet-displayd"
 	jobs+=(displayd)
 	echo "sweet-displayd: installed signed userland daemon"
+fi
+# 2026-11-29: rebootbl (userland/jb/rebootbl.c: PMIC restart reason "bootloader", then reboot) in /var/local/bin,
+# and on the shell's PATH through /var/jb/usr/bin, so `rebootbl` (or `ssh guac rebootbl`) lands in fastboot.
+if [ -f "$U/rebootbl" ]; then
+	sudo install -d -m 0755 "$R/private/var/local/bin" "$R/private/var/jb/usr/bin"
+	sudo install -m 0755 "$U/rebootbl" "$R/private/var/local/bin/rebootbl"
+	sudo ln -sf /var/local/bin/rebootbl "$R/private/var/jb/usr/bin/rebootbl"
+	echo "rebootbl: installed, linked into /var/jb/usr/bin"
 fi
 if [ -f "$U/sweet-gnssfeed" ]; then
 	sudo install -d -m 0755 "$R/private/var/local/bin"
@@ -271,22 +303,22 @@ if [ -d "$U/HakiosAudio.driver" ]; then
 	sudo chown -R 0:0 "$plugin"
 	echo "HakiosAudio.driver: installed HAL plugin"
 fi
-if [ -f "$U/adspd" ] && [ -f "$U/tfa" ] && [ -f "$X/fw/modem-all/adsp.mdt" ]; then
+if [ -f "$U/adspd" ] && [ -f "$U/tfa" ] && [ -f "$XF/modem-all/adsp.mdt" ]; then
 	local="$R/private/var/local"
 	sudo install -d -m 0755 "$local/bin" "$local/fw/adsp"
 	sudo install -m 0755 "$U/adspd" "$U/tfa" "$local/bin/"
-	for f in "$X"/fw/modem-all/adsp.*; do
+	for f in "$XF"/modem-all/adsp.*; do
 		[ -f "$f" ] && sudo install -o 0 -g 0 -m 0644 "$f" "$local/fw/adsp/"
 	done
-	if [ -f "$X/fw/modem-all/adspr.jsn" ]; then
-		sudo install -o 0 -g 0 -m 0644 "$X/fw/modem-all/adspr.jsn" "$local/fw/adsp/"
+	if [ -f "$XF/modem-all/adspr.jsn" ]; then
+		sudo install -o 0 -g 0 -m 0644 "$XF/modem-all/adspr.jsn" "$local/fw/adsp/"
 	fi
-	if [ -f "$X/fw/modem-all/adspua.jsn" ]; then
-		sudo install -o 0 -g 0 -m 0644 "$X/fw/modem-all/adspua.jsn" "$local/fw/adsp/"
+	if [ -f "$XF/modem-all/adspua.jsn" ]; then
+		sudo install -o 0 -g 0 -m 0644 "$XF/modem-all/adspua.jsn" "$local/fw/adsp/"
 	fi
 	sudo install -m 0644 "$TOOLS/../userland/adsp/adspd.boot" "$local/adspd.boot"
-	if [ -f "$X/fw/tfa98xx.cnt" ]; then
-		sudo install -o 0 -g 0 -m 0644 "$X/fw/tfa98xx.cnt" "$local/fw/tfa98xx.cnt"
+	if [ -f "$XF/tfa98xx.cnt" ]; then
+		sudo install -o 0 -g 0 -m 0644 "$XF/tfa98xx.cnt" "$local/fw/tfa98xx.cnt"
 		jobs+=(adspd)
 		echo "ADSP speaker stack: installed; boot job enabled"
 	else
@@ -353,7 +385,9 @@ J = {
         # PMEM_DIRECT=1 (2026-11-26): /dev/pmem through a direct mapping once the radio is up (userland/wland/pmem.c)
         'EnvironmentVariables': {'PMEM_DIRECT': '1'},
         'POSIXSpawnType': 'Interactive', 'StandardOutPath': '/var/local/wland.out',
-        'StandardErrorPath': '/var/local/wland.out'}),
+        'StandardErrorPath': '/var/local/wland.out',
+        # 2026-11-30: out of jetsam's idle band (killed under memory pressure, and a second wland cannot boot the modem)
+        'JetsamProperties': {'JetsamPriority': 19, 'JetsamMemoryLimit': -1}}),
     'sshd': ('/System/Library/LaunchDaemons/com.sweet.sshd.plist', {
         'Label': 'com.sweet.sshd', 'ProgramArguments': ['/var/jb/usr/sbin/sshd', '-D', '-e'], 'RunAtLoad': True,
         'KeepAlive': True, 'POSIXSpawnType': 'Interactive', 'StandardErrorPath': '/var/local/sshd.out'}),
@@ -396,7 +430,7 @@ J['mgfix'] = ('/System/Library/LaunchDaemons/com.sweet.mgfix.plist', {
     'StandardOutPath': '/var/local/mgfix.out', 'StandardErrorPath': '/var/local/mgfix.out'})
 J['bootlog'] = ('/System/Library/LaunchDaemons/com.sweet.bootlog.plist', {
     'Label': 'com.sweet.bootlog', 'RunAtLoad': True, 'KeepAlive': False, 'POSIXSpawnType': 'Interactive',
-    'ProgramArguments': ['/bin/zsh', '-c', 'exec > /var/local/boot-oslog.txt 2>&1; '
+    'ProgramArguments': ['/bin/zsh', '-c', '[ -e /var/local/bootlog.on ] || exit 0; exec > /var/local/boot-oslog.txt 2>&1; '
                          'for p in /usr/local/bin/oslog /var/local/bin/oslog; do '
                          '[ -x $p ] && exec $p -t 240; done; echo no oslog']})
 d = plistlib.load(open(p, 'rb'))
@@ -426,13 +460,36 @@ printf '%s\n' '<?xml version="1.0" encoding="UTF-8"?>' \
 	sudo tee "$R/private/var/keybags/systembag.kb" >/dev/null
 sudo chown 0:0 "$R/private/var/keybags/systembag.kb"; sudo chmod 0600 "$R/private/var/keybags/systembag.kb"
 
+# HANDMADE=TAR (2026-12-07): the by-hand state of a phone root (tar of var/... and System/... as on the phone, e.g.
+# hotdogg-ios27-handmade-20261206.tar) laid over the image last. /var is a symlink to private/var on iOS, and tar does
+# not extract through symlinks, so var/ goes under private/.
+if [ -n "${HANDMADE:-}" ]; then
+	[ -f "$HANDMADE" ] || { echo "HANDMADE tar not found: $HANDMADE" >&2; exit 1; }
+	echo "hand-made state: $HANDMADE"
+	sudo tar -xpf "$HANDMADE" -C "$R/private" --exclude '._*' var
+	sudo tar -xpf "$HANDMADE" -C "$R" --exclude '._*' System 2>/dev/null || true
+fi
+
 df -h "$R"
 hdiutil detach "$R"
 trap - EXIT
+if [ "${FS:-hfs}" = apfs ]; then
+	# 2026-12-07: no 39 GiB raw .cdr in between. Attach the sparse image without mounting and copy the APFS
+	# container straight from its partition device; apfs-container-extract.py writes only the non-zero data.
+	dev=$(hdiutil attach -nomount -noverify "$NAME.sparseimage" | awk '/Apple_APFS/ {print $1; exit}')
+	[ -n "$dev" ] || { echo "no Apple_APFS partition in $NAME.sparseimage" >&2; exit 1; }
+	trap 'hdiutil detach "${dev%s*}" >/dev/null 2>&1 || true' EXIT
+	sudo python3 "$TOOLS/apfs-container-extract.py" "/dev/r${dev#/dev/}" "$NAME.apfs"
+	sudo chown "$(id -u):$(id -g)" "$NAME.apfs"
+	hdiutil detach "${dev%s*}"
+	trap - EXIT
+	ls -ls "$NAME.apfs"
+	exit 0
+fi
 # The partition gets the bare volume: a raw image (UDTO) of the sparse image, no partition map.
-hdiutil convert ios27-root.sparseimage -format UDTO -o ios27-root
-ls -l ios27-root.cdr
-shasum -a 256 ios27-root.cdr
+hdiutil convert "$NAME.sparseimage" -format UDTO -o "$NAME"
+ls -l "$NAME.cdr"
+shasum -a 256 "$NAME.cdr"
 # Sparse image for fastboot: ONLY with tools/hfs2simg.py. A generic converter drops all-zero blocks that HFS uses
 # (2026-11-20: corrupted dyld and the cache on the phone, launchd crashed).
-python3 "$TOOLS/hfs2simg.py" ios27-root.cdr ios27-root.simg
+python3 "$TOOLS/hfs2simg.py" "$NAME.cdr" "$NAME.simg"
