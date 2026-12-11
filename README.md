@@ -1,3 +1,7 @@
+> **This project continues as [Project Relish](https://github.com/project-relish/ProjectRelish)**
+> (https://project-relish.github.io): macOS and iOS on Snapdragon phones, with one build script, a boot menu for every OS and a repo per
+> phone. New work happens there; this repository stays as the history of the port.
+
 # macOS 27 on the OnePlus 7T Pro 5G McLaren (hotdogg)
 
 macOS 27.2 for the OnePlus 7T Pro 5G McLaren, from the OnePlus 7 Pro port
